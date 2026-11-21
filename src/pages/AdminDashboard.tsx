@@ -135,6 +135,7 @@ type Modalidad = '10K' | '4K' | '5K'; // WE CAN MOVE 3K vive en una tabla indepe
 type Access3KState = 'checking' | 'signed-out' | 'unauthorized' | 'authorized' | 'error';
 
 interface WeCanMoveRegistration {
+  kit_entregado: boolean;
   id: string;
   race_id: string;
   modalidad: '3K';
@@ -1678,7 +1679,7 @@ const AtletasList = ({ scope, onUpdateCount }: { scope: RaceScope; onUpdateCount
       for (let offset = 0; ; offset += pageSize) {
         const { data, error } = await (supabase as any)
           .from('we_can_move_registrations')
-          .select('id,race_id,modalidad,evento,nombre,apellido,cedula,email,telefono,fecha_nacimiento,genero,movilidad_reducida,contacto_emergencia,telefono_emergencia,nombre_mascota,tipo_mascota,raza_mascota,estado,created_at')
+          .select('id,race_id,modalidad,evento,nombre,apellido,cedula,email,telefono,fecha_nacimiento,genero,movilidad_reducida,contacto_emergencia,telefono_emergencia,nombre_mascota,tipo_mascota,raza_mascota,estado,created_at,kit_entregado')
           .eq('race_id', scope.raceId)
           .order('created_at', { ascending: false })
           .range(offset, offset + pageSize - 1);
@@ -1777,6 +1778,28 @@ const AtletasList = ({ scope, onUpdateCount }: { scope: RaceScope; onUpdateCount
       if (selectedAtleta?.id === id) setSelectedAtleta(prev => prev ? { ...prev, pago_verificado: nv } : null);
     } catch (err: any) { alert(err.message); }
     finally { setIsTogglingPayment(null); }
+  };
+
+  const [kit3KBusy, setKit3KBusy] = useState<string | null>(null);
+  const kit3KLock = useRef(false);
+  const marcarKit3K = async (a: WeCanMoveRegistration) => {
+    if (kit3KLock.current || access3K !== 'authorized' || a.race_id !== scope.raceId) return;
+    kit3KLock.current = true;
+    setKit3KBusy(a.id);
+    try {
+      const { data, error } = await (supabase as any).rpc('rc_marcar_kit_3k', {
+        p_id: a.id, p_race_id: a.race_id, p_entregado: !a.kit_entregado,
+      });
+      if (error) throw new Error(error.message);
+      if (typeof data !== 'boolean') throw new Error('Supabase no confirmó la entrega.');
+      setWeCanMove(rows => rows.map(row => row.id === a.id ? { ...row, kit_entregado: data } : row));
+      setSelected3K(row => row?.id === a.id ? { ...row, kit_entregado: data } : row);
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : 'No se pudo guardar el chequeo del kit.');
+    } finally {
+      kit3KLock.current = false;
+      setKit3KBusy(null);
+    }
   };
 
   const toggleKit = async (id: string, current?: boolean) => {
@@ -2180,13 +2203,21 @@ const AtletasList = ({ scope, onUpdateCount }: { scope: RaceScope; onUpdateCount
                   </td>
                   <td data-label="Estado" className="p-4">
                     <span className="text-[9px] text-green-400 font-black uppercase flex items-center gap-1"><CheckCircle size={12} /> Confirmado</span>
-                    <span className="block text-[9px] text-gray-500 mt-1">Sin dorsal · Sin kit</span>
+                    <span className="block text-[9px] text-gray-500 mt-1">Sin dorsal · {a.kit_entregado ? 'Kit entregado' : 'Kit pendiente'}</span>
                   </td>
                   <td className="p-4 text-center">
+                    <div className="rc-actions">
                     <button onClick={() => setSelected3K(a)}
                       className="p-2 rounded-lg bg-white/5 hover:bg-violet-500 hover:text-white transition-all" title="Ver inscripción 3K y datos de mascota">
                       <Eye size={16} />
                     </button>
+                      <button type="button" title={a.kit_entregado ? 'Revertir entrega de kit' : 'Marcar kit entregado'}
+                        aria-label={`Entrega de kit de ${a.nombre} ${a.apellido}`} aria-pressed={a.kit_entregado}
+                        onClick={() => void marcarKit3K(a)} disabled={kit3KBusy !== null || access3K !== 'authorized'}
+                        className={`p-2 rounded-lg transition-all border ${a.kit_entregado ? 'bg-amber-500/10 text-amber-400 border-amber-500/30 hover:bg-amber-500 hover:text-black' : 'bg-white/5 text-gray-500 border-transparent hover:bg-amber-500/20 hover:text-amber-400'}`}>
+                        {kit3KBusy === a.id ? <RefreshCw size={16} className="animate-spin" /> : <Gift size={16} />}
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -2241,7 +2272,7 @@ const AtletasList = ({ scope, onUpdateCount }: { scope: RaceScope; onUpdateCount
               ))}
             </div>
             <div className="mt-5 p-4 border border-green-500/25 bg-green-500/5 rounded-xl text-green-300 text-[10px] font-black uppercase">
-              Inscripción confirmada · USD 0 · No requiere pago, dorsal, kit ni franela
+              Inscripción confirmada · USD 0 · Sin pago, dorsal ni franela · {selected3K.kit_entregado ? 'Kit entregado' : 'Kit pendiente'}
             </div>
           </div>
         </div>, document.body
