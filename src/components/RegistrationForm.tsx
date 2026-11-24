@@ -1,9 +1,37 @@
 /**
- * RAYOCERO — REGISTRATION TERMINAL (V38.7 — SELECCIÓN DE EVENTO ANTES DEL FORMULARIO)
+ * RAYOCERO — REGISTRATION TERMINAL (V38.9 — CATEGORÍAS LED DE 5 EN 5 AÑOS)
  * Senior Dev: MIA (Valkyron Group)
  * CEO: Lualdo Sciscioli
  * Architecture: React / TypeScript / Supabase / React Query / Framer Motion
  * REGLA DE ORO: Evolución sin Destrucción. Código completo. Copy-paste ready.
+ *
+ * CHANGELOG V38.9 (sobre V38.8, por instrucción del CEO):
+ * [V38.9-1] BUG FIX: las categorías Master se calculaban de 10 en 10 años.
+ *           Tabla oficial "LED · PREMIOS Y CATEGORÍAS" (masculino y femenino):
+ *             Juvenil (16-19)      · Libre (20-29)
+ *             Sub Master A (30-34) · Sub Master B (35-39)
+ *             Master A (40-44)     · Master B (45-49)
+ *             Master C (50-54)     · Master D (55-59)
+ *             Master E (60-64)     · Master F (65-69)
+ *             Master G (70+)       · Movilidad Reducida
+ *           "Absoluto" es premiación por llegada general: no se asigna aquí.
+ * [V38.9-2] La tabla vive en este archivo (LED_CATEGORIAS_5) y se aplica con
+ *           el detector local isLedRunRace(), el mismo que ya selecciona la
+ *           config LED. Se deja de depender de calcularCategoriaLedCoro /
+ *           isLedCoroRace de lib/api.ts (lib/api.ts NO se modifica).
+ * [V38.9-3] Las categorías cuyo rango cambió incluyen el rango en el nombre
+ *           ("Master A (40-44) Masculino") para no confundirse con registros
+ *           antiguos de 10 años. Juvenil y Libre conservan su texto.
+ * [V38.9-4] La vista previa de categoría muestra también la edad calculada.
+ * [V38.9-5] Diagnóstico: aviso en consola si la API devuelve una categoría
+ *           distinta a la enviada (indicaría un recálculo en lib/api.ts).
+ * [V38.9-6] 499 Coro y Caninata conservan calcularCategoria() original.
+ *           Precios, Cashea, pago móvil, dorsal, 3K cerrado, RLS y SQL intactos.
+ *
+ * CHANGELOG V38.8 (sobre V38.7):
+ * [V38.8-1] Cierre de inscripciones WE CAN MOVE 3K: tarjeta deshabilitada,
+ *           pantalla "Inscripciones cerradas" para enlaces guardados y
+ *           defensa adicional en handleSubmit. LED 10K / 5K sin cambios.
  *
  * CHANGELOG V38.7 (sobre V38.6, por instrucción del CEO):
  * [V38.7-1] Entrada directa /registro?race=<id> de WE RUN RAYOCERO CORO (botón
@@ -172,8 +200,10 @@ import { useMutation } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import imageCompression from "browser-image-compression";
 
+// [V38.9-2] calcularCategoriaLedCoro / isLedCoroRace ya no se importan: la
+// tabla oficial de 5 en 5 años vive en este archivo (LED_CATEGORIAS_5).
 import {
-  registerRunner, calcularEdad, calcularCategoriaLedCoro, isLedCoroRace,
+  registerRunner, calcularEdad,
   type RegistrationFormData,
 } from "@/lib/api";
 import { supabase } from "@/lib/supabase";
@@ -203,6 +233,9 @@ interface RaceStaticConfig {
 }
 
 interface PetData { nombrePerro: string; razaPerro: string; }
+
+// [V38.9-1] Rango de edad de una categoría (ambos extremos inclusive).
+interface RangoCategoria { nombre: string; min: number; max: number; }
 
 // Cashea envió este enlace de producto compartido; no es una orden única por participante.
 // [V38.5] Exclusivo de la modalidad LED Coro 10K. El importe mostrado en
@@ -615,7 +648,7 @@ const useTargetRace = () => {
 };
 
 // ---------------------------------------------------------------------------
-// calcularCategoria
+// calcularCategoria — LEGACY (499 Coro / Caninata 10K). Sin cambios.
 // ---------------------------------------------------------------------------
 
 const calcularCategoria = (
@@ -633,6 +666,46 @@ const calcularCategoria = (
   if (edad >= 60 && edad <= 69) return `Master C ${g}`;
   if (edad >= 70 && edad <= 79) return `Master D ${g}`;
   return `Absoluto ${g}`;
+};
+
+// ---------------------------------------------------------------------------
+// [V38.9-1] CATEGORÍAS OFICIALES LED — DE 5 EN 5 AÑOS
+// ---------------------------------------------------------------------------
+
+/**
+ * Tabla oficial "LED · PREMIOS Y CATEGORÍAS" (masculino y femenino).
+ * Única fuente de verdad en el registro: para cambiar un rango se edita aquí.
+ * [V38.9-3] Juvenil y Libre conservan su texto (su rango no cambió); el resto
+ * lleva el rango en el nombre para distinguirse de registros de 10 años.
+ * "Absoluto" NO figura: es premiación por llegada general, no por edad.
+ */
+const LED_CATEGORIAS_5: readonly RangoCategoria[] = [
+  { nombre: "Juvenil",              min: 16, max: 19 },
+  { nombre: "Libre",                min: 20, max: 29 },
+  { nombre: "Sub Master A (30-34)", min: 30, max: 34 },
+  { nombre: "Sub Master B (35-39)", min: 35, max: 39 },
+  { nombre: "Master A (40-44)",     min: 40, max: 44 },
+  { nombre: "Master B (45-49)",     min: 45, max: 49 },
+  { nombre: "Master C (50-54)",     min: 50, max: 54 },
+  { nombre: "Master D (55-59)",     min: 55, max: 59 },
+  { nombre: "Master E (60-64)",     min: 60, max: 64 },
+  { nombre: "Master F (65-69)",     min: 65, max: 69 },
+  { nombre: "Master G (70+)",       min: 70, max: Number.POSITIVE_INFINITY },
+];
+
+/**
+ * @brief Categoría LED 10K según edad, género y movilidad reducida.
+ * @details Menores de 16 no figuran en la tabla oficial: se conserva
+ *          "Junior" (comportamiento previo) para no bloquear la inscripción.
+ */
+const calcularCategoriaLed = (
+  edad: number, genero: "M" | "F", movilidadReducida: boolean,
+): string => {
+  const g = genero === "M" ? "Masculino" : "Femenino";
+  if (movilidadReducida) return "Movilidad Reducida";
+  if (edad < 16)         return `Junior ${g}`;
+  const rango = LED_CATEGORIAS_5.find((c) => edad >= c.min && edad <= c.max);
+  return `${rango ? rango.nombre : "Master G (70+)"} ${g}`;
 };
 
 // ---------------------------------------------------------------------------
@@ -875,6 +948,8 @@ function RegistrationFormActive({
   const envioFueCashea = useRef(false);
   // Ref: impide dos POST aunque React todavía no haya renderizado el loading.
   const submitLockRef = useRef(false);
+  // [V38.9-5] Categoría enviada a la API, para detectar recálculos ajenos.
+  const categoriaEnviadaRef = useRef("");
   const [casheaAbierto,      setCasheaAbierto]      = useState(false);
   const [casheaPrimeraCuota, setCasheaPrimeraCuota] = useState(false);
   const [contactoEmergencia, setContactoEmergencia] = useState("");
@@ -912,7 +987,10 @@ function RegistrationFormActive({
     [fechaNacimiento],
   );
 
-  const aplicaCategoriaLedCoro = modalidad === "10K" && isLedCoroRace(race.name);
+  // [V38.9-2] 10K de carrera LED → tabla oficial de 5 en 5 años.
+  // Usa el mismo detector local que selecciona la config LED (isLedRunRace),
+  // así el nombre real en BD ("WE RUN RAYOCERO 10K - 5K CORO") siempre aplica.
+  const aplicaCategoriaLedCoro = modalidad === "10K" && isLedRace;
 
   const categoria = useMemo(() => {
     if (isWeCanMove3K) return "Caminata con Mascotas WE CAN MOVE 3K";
@@ -921,7 +999,7 @@ function RegistrationFormActive({
       if (isCaninataRaceType) return "Caminata Canina / Familiar";
       return "Caminata Recreativa 5K";
     }
-    if (aplicaCategoriaLedCoro) return calcularCategoriaLedCoro(edad, genero, movilidadReducida);
+    if (aplicaCategoriaLedCoro) return calcularCategoriaLed(edad, genero, movilidadReducida); // [V38.9-1]
     return calcularCategoria(edad, genero, movilidadReducida);
   }, [edad, genero, movilidadReducida, modalidad, aplicaCategoriaLedCoro, isCaninataRaceType, isWeCanMove3K]);
 
@@ -940,6 +1018,17 @@ function RegistrationFormActive({
   const mutation = useMutation({
     mutationFn: registerRunner,
     onSuccess: (data) => {
+      // [V38.9-5] Si la API guardó otra categoría, lib/api.ts la está
+      // recalculando con una tabla distinta a LED_CATEGORIAS_5.
+      if (
+        categoriaEnviadaRef.current &&
+        data?.categoria &&
+        data.categoria !== categoriaEnviadaRef.current
+      ) {
+        console.warn("[RAYOCERO][REGISTRO] Categoría distinta a la enviada:", {
+          enviada: categoriaEnviadaRef.current, devuelta: data.categoria,
+        });
+      }
       // Regla RayoCero: Cashea y Pago Móvil reciben el dorsal inmediatamente.
       // La aprobación administrativa del pago permanece independiente.
       if (isCaninataRaceType) {
@@ -1163,7 +1252,7 @@ function RegistrationFormActive({
         fechaNacimiento, // [V38.2] ISO validado; nunca inventar fecha por defecto.
         genero,
         talla,
-        movilidadReducida, categoria,
+        movilidadReducida, categoria, // [V38.9-1] LED 10K: tabla de 5 en 5 años
         monto: precio.montoBs > 0 ? String(precio.montoBs.toFixed(2)) : "0",
         // La columna existente referencia_pago permite al admin identificar CASHEA
         // sin modificar lib/api.ts ni exigir migraciones SQL para nuevas columnas.
@@ -1185,6 +1274,7 @@ function RegistrationFormActive({
       } as RegistrationFormData & Partial<PetData>;
 
       envioFueCashea.current = esCashea;
+      categoriaEnviadaRef.current = categoria; // [V38.9-5]
       await mutation.mutateAsync(payload);
     } catch (err: any) {
       setFormError(mapRegistrationError(err)); // [V37.5-1]
@@ -1499,15 +1589,17 @@ function RegistrationFormActive({
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-center justify-between p-3.5 rounded-xl border border-white/8 bg-white/[0.02]">
+                  <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-white/8 bg-white/[0.02]">
                     <div className="flex items-center gap-2">
                       <div className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                       <span className="text-[10px] text-white/40 uppercase font-bold tracking-wider">
                         Categoría calculada:
+                        {/* [V38.9-4] Edad visible para verificar el rango de 5 años */}
+                        <span className="ml-1 text-white/60 normal-case">({edad} años)</span>
                       </span>
                     </div>
                     <span
-                      className="text-[11px] font-black uppercase px-3 py-1 rounded-lg"
+                      className="text-[11px] font-black uppercase px-3 py-1 rounded-lg text-right"
                       style={{
                         background: `${accentColor}10`,
                         color: accentColor,
