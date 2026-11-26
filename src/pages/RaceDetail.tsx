@@ -1,18 +1,25 @@
 /**
- * RAYO CERO — RACE OPERATIVE DETAIL (EVOLUTION V15.4 — WE RUN LED CORO)
+ * RAYO CERO — RACE OPERATIVE DETAIL (EVOLUTION V15.5 — LED CORO CLOSURE)
  * Senior Dev: MIA (Valkyron Group)
  * CEO: Lualdo Sciscioli
  * REGLA DE ORO: Evolución sin Destrucción. Código completo. Copy-paste ready.
  *
- * CHANGELOG V15.4 (evoluciona sobre V15.3):
- * [V15.4-1] WeRunCoroDetail: nuevo componente para "WE RUN RAYOCERO LED CORO 10K".
- *           Muestra panel "Ruta Táctica Próximamente" en lugar del mapa interactivo.
- *           Botón INSCRIBIRME activo cuando race.inscripciones_abiertas=true,
- *           panel cerrado cuando false. Dot de estado reactivo.
- * [V15.4-2] Router: isLedRunRace evaluado ANTES que isCoroRace para evitar
- *           que la keyword "coro" en el nombre capture esta carrera en CoroDetail.
- * [V15.4-3] isLedRunRace: detecta por keyword "led" en el nombre.
- *           Caninata / Barquisimeto / CoroDetail — SIN NINGÚN CAMBIO.
+ * CHANGELOG V15.5 (evoluciona sobre V15.4):
+ * [V15.5-1] Detecta la carrera LED Coro por "WE RUN RAYOCERO" + "CORO",
+ *           incluso cuando el nombre real en BD es "WE RUN RAYOCERO 10K - 5K CORO"
+ *           y no contiene literalmente la palabra LED. Alineado con V39.0.
+ * [V15.5-2] El banner LED y el router usan el mismo detector; evita que la ficha
+ *           LED caiga por error en CoroDetail / gráfica 499.
+ * [V15.5-3] Estado de inscripción actualizado en tiempo real por Supabase
+ *           Realtime, al volver a la pestaña y mediante revalidación periódica.
+ * [V15.5-4] Guardia adicional: no navega al formulario si el estado conocido
+ *           de la carrera LED ya está cerrado.
+ *           499 Coro, Caninata y Barquisimeto conservan su lógica visual.
+ *
+ * CHANGELOG V15.4 (base preservada):
+ * [V15.4-1] WeRunCoroDetail y panel de cierre reactivo a inscripciones_abiertas.
+ * [V15.4-2] LED evaluado antes que Coro en el router.
+ * [V15.4-3] Detección LED por nombre.
  *
  * CHANGELOG V15.3 (base preservada):
  * [V15.3-1] attribution="" en los 3 TileLayer.
@@ -74,9 +81,13 @@ const hasMapConfig = (name: string): boolean => {
   return RACE_CONFIGS[name]?.hasMap ?? false;
 };
 
-// [V15.4-3] Detectores — orden importa en el router
-const isLedRunRace = (name: string): boolean =>
-  (name?.toLowerCase() ?? "").includes("led");
+// [V15.5-1] Detector alineado con RegistrationForm V39.0.
+// La fila real de public.races puede llamarse "WE RUN RAYOCERO 10K - 5K CORO"
+// sin incluir la palabra LED; sigue siendo la carrera WE RUN LED CORO.
+const isLedRunRace = (name: string): boolean => {
+  const n = name?.toLowerCase() ?? "";
+  return n.includes("led") || (/we\s*run\s*rayocero/i.test(n) && /\bcoro\b/i.test(n));
+};
 
 const isBarquisimetoRace = (name: string): boolean => {
   const n = name?.toLowerCase() ?? "";
@@ -86,7 +97,7 @@ const isBarquisimetoRace = (name: string): boolean => {
 const isCoroRace = (name: string): boolean => {
   const n = name?.toLowerCase() ?? "";
   return (n.includes("coro") || n.includes("falcón") || n.includes("falcon") || n.includes("499"))
-    && !n.includes("led"); // evitar captura de WE RUN LED CORO
+    && !isLedRunRace(name); // evitar captura de WE RUN LED CORO, incluso sin "LED" en BD
 };
 
 const isCaninataRace = (name: string): boolean =>
@@ -98,7 +109,7 @@ const isCaninataRace = (name: string): boolean =>
 const getRaceBanner = (name: string = ""): string | null => {
   const n = name.toLowerCase();
   if (n.includes("caninata"))  return flyerCaninataBanner;
-  if (n.includes("led"))       return ledRunHero;
+  if (isLedRunRace(name))       return ledRunHero;
   if (n.includes("499") || n.includes("agosto")) return portada499Agosto;
   if (n.includes("coro") || n.includes("falcón") || n.includes("falcon") || n.includes("octubre"))
     return flyerOctubreInscripciones;
@@ -1119,8 +1130,71 @@ const RaceDetail = () => {
     })();
   }, [race, id]);
 
+  // [V15.5-3] La ficha LED no depende exclusivamente de la carga inicial.
+  // Realtime actualiza el CTA cuando Supabase cambia inscripciones_abiertas;
+  // focus/visibility + polling cubren sesiones reconectadas o sin Realtime activo.
+  useEffect(() => {
+    if (!id || !race || !isLedRunRace(race.name)) return;
+
+    let active = true;
+    const refreshLedStatus = async () => {
+      try {
+        const { data, error } = await supabase
+          .from("races")
+          .select("inscripciones_abiertas")
+          .eq("id", id)
+          .maybeSingle();
+        if (error) throw error;
+        if (active && data && typeof data.inscripciones_abiertas === "boolean") {
+          setRace((current: any) => current && current.inscripciones_abiertas !== data.inscripciones_abiertas
+            ? { ...current, inscripciones_abiertas: data.inscripciones_abiertas }
+            : current);
+        }
+      } catch (err) {
+        console.error("[RAYOCERO][LED CORO] No se pudo actualizar el estado de inscripción:", err);
+      }
+    };
+
+    const channel = supabase
+      .channel(`rayocero-led-inscripciones-${id}`)
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "races", filter: `id=eq.${id}` },
+        (payload: any) => {
+          const open = payload?.new?.inscripciones_abiertas;
+          if (active && typeof open === "boolean") {
+            setRace((current: any) => current && current.inscripciones_abiertas !== open
+              ? { ...current, inscripciones_abiertas: open }
+              : current);
+          }
+        },
+      )
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") void refreshLedStatus();
+      });
+
+    const onFocus = () => { void refreshLedStatus(); };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void refreshLedStatus();
+    };
+    const intervalId = window.setInterval(() => { void refreshLedStatus(); }, 30_000);
+
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      void supabase.removeChannel(channel);
+    };
+  }, [id, race?.name]);
+
   const handleRegister = (e: React.MouseEvent) => {
     e.preventDefault();
+    // [V15.5-4] No navegar si la ficha ya recibió el estado de cierre.
+    if (race && isLedRunRace(race.name) && race.inscripciones_abiertas !== true) return;
     if (race && isCaninataRace(race.name)) {
       navigate(`/registro?race=${id}&tipo=caninata`);
     } else {

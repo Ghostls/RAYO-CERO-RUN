@@ -1,9 +1,19 @@
 /**
- * RAYOCERO — REGISTRATION TERMINAL (V38.9 — CATEGORÍAS LED DE 5 EN 5 AÑOS)
+ * RAYOCERO — REGISTRATION TERMINAL (V39.0 — CIERRE DE INSCRIPCIONES LED CORO)
  * Senior Dev: MIA (Valkyron Group)
  * CEO: Lualdo Sciscioli
  * Architecture: React / TypeScript / Supabase / React Query / Framer Motion
  * REGLA DE ORO: Evolución sin Destrucción. Código completo. Copy-paste ready.
+ *
+ * CHANGELOG V39.0 (sobre V38.9):
+ * [V39.0-1] Cierre de WE RUN RAYOCERO LED CORO 10K / 5K cuando
+ *           races.inscripciones_abiertas = false.
+ * [V39.0-2] La tarjeta LED queda deshabilitada también al abrir un enlace
+ *           directo de una carrera ya cerrada.
+ * [V39.0-3] Pantalla de cierre para ?modo=led y protección en handleSubmit:
+ *           vuelve a consultar Supabase antes de procesar una inscripción.
+ * [V39.0-4] No modifica inscripciones existentes, precios, Cashea, dorsales,
+ *           499 Coro, Caninata ni la tabla separada WE CAN MOVE 3K.
  *
  * CHANGELOG V38.9 (sobre V38.8, por instrucción del CEO):
  * [V38.9-1] BUG FIX: las categorías Master se calculaban de 10 en 10 años.
@@ -772,6 +782,9 @@ export default function RegistrationForm() {
           {cards.map(({ r, wcm }) => {
             const isCan = isCaninataRace(r.name);
             const isLed = isLedRunRace(r.name);
+            // [V39.0] El cierre aplica solo a WE RUN RAYOCERO CORO (LED 10K/5K).
+            const ledInscripcionesCerradas = isWeCanMoveRace(r.name) && r.inscripciones_abiertas !== true;
+            const tarjetaDeshabilitada = wcm || ledInscripcionesCerradas;
             // [V37.3-4] color por tipo
             const color = isCan ? "#FDD454" : isLed ? "#FCD34D" : "#00f2ff";
             // [V37.3-6] badge label por tipo
@@ -788,9 +801,9 @@ export default function RegistrationForm() {
             return (
               <motion.div
                 key={`${r.id}-${wcm ? "wcm" : "std"}`}
-                whileHover={{ scale: 1.02 }}
+                whileHover={{ scale: tarjetaDeshabilitada ? 1 : 1.02 }}
                 onClick={() => {
-                  if (wcm) return; // WE CAN MOVE cerrado; LED conserva su flujo.
+                  if (tarjetaDeshabilitada) return; // [V39.0] No abrir modos/eventos cerrados.
                   setModoWeCanMove(wcm);
                   setRace(r);
                   // [V38.7-2] WE RUN Coro siempre con modo explícito para que el
@@ -803,8 +816,8 @@ export default function RegistrationForm() {
                       : { race: r.id },
                   );
                 }}
-                aria-disabled={wcm || undefined}
-                className={`${wcm ? "cursor-default opacity-70" : "cursor-pointer hover:border-white/20"} bg-white/[0.02] border border-white/10 rounded-3xl p-6 transition-all flex flex-col justify-between`}
+                aria-disabled={tarjetaDeshabilitada || undefined}
+                className={`${tarjetaDeshabilitada ? "cursor-default opacity-60" : "cursor-pointer hover:border-white/20"} bg-white/[0.02] border border-white/10 rounded-3xl p-6 transition-all flex flex-col justify-between`}
               >
                 <div>
                   <div className="flex justify-between items-start mb-4">
@@ -834,15 +847,21 @@ export default function RegistrationForm() {
                         INSCRIPCIÓN GRATUITA · SIN KIT NI FRANELA
                       </p>
                     )}
+                    {ledInscripcionesCerradas && (
+                      <p className="flex items-center gap-2 text-amber-300">
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                        EL PERÍODO DE INSCRIPCIÓN LED HA FINALIZADO
+                      </p>
+                    )}
                   </div>
                 </div>
                 <button
                   type="button"
-                  disabled={wcm}
+                  disabled={tarjetaDeshabilitada}
                   className="disabled:cursor-not-allowed disabled:opacity-60 w-full py-3 rounded-xl font-black uppercase text-xs tracking-wider flex items-center justify-center gap-2 transition-all"
                   style={{ background: color, color: "#03070b" }}
                 >
-                  {wcm ? "INSCRIPCIONES CERRADAS" : "INICIAR REGISTRO"} <ChevronRight className="h-4 w-4" />
+                  {tarjetaDeshabilitada ? "INSCRIPCIONES CERRADAS" : "INICIAR REGISTRO"} <ChevronRight className="h-4 w-4" />
                 </button>
               </motion.div>
             );
@@ -868,6 +887,28 @@ export default function RegistrationForm() {
           </button>
           <button type="button" onClick={() => { setModoWeCanMove(false); setRace(null); setSearchParams({}); }}
             className="w-full py-3 text-xs font-bold uppercase text-white/60 hover:text-white">
+            Volver a eventos
+          </button>
+        </section>
+      </main>
+    );
+  }
+
+  // [V39.0] Bloquea enlaces guardados/directos al formulario LED 10K / 5K.
+  // WE CAN MOVE 3K conserva su pantalla de cierre independiente anterior.
+  if (isWeCanMoveRace(race.name) && modoUrl === "led" && race.inscripciones_abiertas !== true) {
+    return (
+      <main className="min-h-screen bg-[#03070b] text-white pt-28 pb-20 px-4 flex justify-center">
+        <section role="status" className="w-full max-w-xl h-fit rounded-3xl border border-amber-400/30 bg-white/[0.03] p-6 sm:p-10 text-center space-y-5">
+          <Flag className="h-12 w-12 mx-auto text-[#FCD34D]" />
+          <p className="text-xs font-black uppercase tracking-widest text-[#FCD34D]">WE RUN RAYOCERO · LED CORO 10K / 5K</p>
+          <h1 className="text-3xl sm:text-4xl font-black uppercase break-words">Inscripciones cerradas</h1>
+          <p className="text-sm text-white/70 leading-relaxed">
+            El período de inscripción para WE RUN RAYOCERO LED CORO 10K y 5K ha finalizado.
+            Las inscripciones registradas previamente se mantienen en el sistema.
+          </p>
+          <button type="button" onClick={() => { setModoWeCanMove(false); setRace(null); setSearchParams({}); }}
+            className="w-full rounded-xl bg-[#FCD34D] px-4 py-4 text-xs font-black uppercase text-[#03070b]">
             Volver a eventos
           </button>
         </section>
@@ -1070,6 +1111,26 @@ function RegistrationFormActive({
     if (isWeCanMove3K) {
       setFormError("Las inscripciones de WE CAN MOVE 3K están cerradas.");
       return;
+    }
+
+    // [V39.0] Verificación fresca: evita que un formulario abierto antes del
+    // cierre permita enviar una inscripción LED después de cambiar la BD.
+    if (isWeCanMoveRace(race.name)) {
+      const { data: estadoCarrera, error: errorEstadoCarrera } = await supabase
+        .from("races")
+        .select("inscripciones_abiertas")
+        .eq("id", race.id)
+        .maybeSingle();
+
+      if (errorEstadoCarrera) {
+        console.error("[RAYOCERO][CIERRE LED] No se pudo verificar el estado:", errorEstadoCarrera);
+        setFormError("No se pudo verificar si las inscripciones siguen abiertas. No se envió el registro; intenta nuevamente.");
+        return;
+      }
+      if (estadoCarrera?.inscripciones_abiertas !== true) {
+        setFormError("Las inscripciones de WE RUN RAYOCERO LED CORO 10K / 5K están cerradas.");
+        return;
+      }
     }
 
     // [V38.5] Protección adicional contra un método Cashea residual

@@ -1,8 +1,33 @@
 /**
- * VALKYRON GROUP — RAYO CERO API LAYER (V3.4 - INTEGRIDAD Y EFICIENCIA)
+ * VALKYRON GROUP — RAYO CERO API LAYER (V3.5 - CATEGORÍAS LED DE 5 EN 5 AÑOS)
  * Senior Dev: MIA (Valkyron Group)
  * CEO: Lualdo Sciscioli
  * REGLA DE ORO: Código completo sin omisiones. Copy-paste ready.
+ *
+ * CHANGELOG V3.5 (sobre V3.4):
+ * [V3.5-1] BUG FIX CRÍTICO: calcularCategoriaLedCoro() usaba la tabla vieja
+ *          ("50-59", Master C 60-69, Master D 70+, nombres sin rango) y
+ *          registerRunner() la aplica SIEMPRE al 10K LED Coro, pisando la
+ *          categoría enviada por RegistrationForm V38.9. Ahora usa la tabla
+ *          oficial "LED · PREMIOS Y CATEGORÍAS" de 5 en 5 años, con nombres
+ *          idénticos 1:1 a LED_CATEGORIAS_5 del formulario:
+ *            Juvenil (16-19)      · Libre (20-29)
+ *            Sub Master A (30-34) · Sub Master B (35-39)
+ *            Master A (40-44)     · Master B (45-49)
+ *            Master C (50-54)     · Master D (55-59)
+ *            Master E (60-64)     · Master F (65-69)
+ *            Master G (70+)       · Movilidad Reducida
+ * [V3.5-2] LED_CORO_CATEGORIAS exportada: única tabla de rangos de la API.
+ * [V3.5-3] Errores de validación legibles: antes un dato inválido mostraba
+ *          al usuario el JSON crudo de Zod; ahora "Dato inválido (campo): …".
+ * [V3.5-4] Normalización defensiva en el INSERT: nombre/apellido sin espacios
+ *          sobrantes y email en minúsculas (índice único case-sensitive).
+ * [V3.5-5] getResultsByBib(): ya no falla si el mismo dorsal existe en varias
+ *          carreras (el dorsal es único POR carrera). Acepta raceId opcional.
+ *          Tolera tiempo_chip nulo o con formato MM:SS sin lanzar excepción.
+ * [V3.5-6] calcularPace()/calcularVelocidad(): no devuelven NaN.
+ * [V3.5-7] 499 Coro y Caninata: calcularCategoria() sin cambios.
+ *          Sin cambios a tablas, rutas, Cashea, pagos ni dorsales.
  *
  * CHANGELOG V3.4 (sobre V3.3):
  * [V3.4-1] Edad por cumpleaños real (sin error por año de 365.25 días).
@@ -62,7 +87,8 @@ export function calcularEdad(fechaNacimiento: string): number {
 }
 
 export function calcularPace(tiempoSegundos: number, distanciaKm: number): string {
-  if (distanciaKm <= 0) return "0:00/km";
+  // [V3.5-6] Distancia no numérica tampoco debe producir "NaN:NaN/km".
+  if (!Number.isFinite(distanciaKm) || distanciaKm <= 0) return "0:00/km";
   if (!Number.isFinite(tiempoSegundos) || tiempoSegundos < 0) return "0:00/km";
   const totalSegundos = Math.round(tiempoSegundos / distanciaKm);
   const minutos = Math.floor(totalSegundos / 60);
@@ -71,14 +97,30 @@ export function calcularPace(tiempoSegundos: number, distanciaKm: number): strin
 }
 
 export function calcularVelocidad(tiempoSegundos: number, distanciaKm: number): number {
-  if (tiempoSegundos <= 0) return 0;
+  // [V3.5-6] Entradas no numéricas → 0 en lugar de NaN.
+  if (!Number.isFinite(tiempoSegundos) || tiempoSegundos <= 0) return 0;
+  if (!Number.isFinite(distanciaKm) || distanciaKm <= 0) return 0;
   return parseFloat(((distanciaKm / tiempoSegundos) * 3600).toFixed(4));
+}
+
+/**
+ * [V3.5-5] Convierte tiempo_chip ("HH:MM:SS" o "MM:SS") a segundos.
+ * Devuelve null si el valor es nulo o no tiene un formato reconocible.
+ */
+function tiempoChipASegundos(tiempo: unknown): number | null {
+  if (typeof tiempo !== "string") return null;
+  const partes = tiempo.trim().split(":").map(Number);
+  if (partes.length < 2 || partes.length > 3) return null;
+  if (partes.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  const [hh, mm, ss] = partes.length === 3 ? partes : [0, partes[0], partes[1]];
+  return hh * 3600 + mm * 60 + ss;
 }
 
 /**
  * [V3.2-1] Motor de categorías — sistema estándar atletismo venezolano.
  * 9 categorías granulares por edad + Movilidad Reducida.
  * Alineado con CATEGORY_ORDER del AdminDashboard V4.0.
+ * Se conserva para 499 Coro, Caninata y otros canales (NO para LED Coro 10K).
  *
  * Categoría        | Edad
  * -----------------|----------
@@ -116,6 +158,31 @@ export function isLedCoroRace(name: string = ""): boolean {
   return /\bcoro\b/i.test(name) && /\bwe\s*run\s*(?:rayocero\b|led\b)/i.test(name);
 }
 
+/**
+ * [V3.5-2] Tabla oficial "LED · PREMIOS Y CATEGORÍAS" (masculino y femenino).
+ * Rangos de 5 en 5 años, ambos extremos inclusive.
+ * IMPORTANTE: los nombres deben ser idénticos a LED_CATEGORIAS_5 de
+ * RegistrationForm V38.9. Si se cambia uno, cambiar el otro.
+ * "Absoluto" no figura: es premiación por llegada general, no por edad.
+ */
+export const LED_CORO_CATEGORIAS: ReadonlyArray<{ nombre: string; min: number; max: number }> = [
+  { nombre: "Juvenil",              min: 16, max: 19 },
+  { nombre: "Libre",                min: 20, max: 29 },
+  { nombre: "Sub Master A (30-34)", min: 30, max: 34 },
+  { nombre: "Sub Master B (35-39)", min: 35, max: 39 },
+  { nombre: "Master A (40-44)",     min: 40, max: 44 },
+  { nombre: "Master B (45-49)",     min: 45, max: 49 },
+  { nombre: "Master C (50-54)",     min: 50, max: 54 },
+  { nombre: "Master D (55-59)",     min: 55, max: 59 },
+  { nombre: "Master E (60-64)",     min: 60, max: 64 },
+  { nombre: "Master F (65-69)",     min: 65, max: 69 },
+  { nombre: "Master G (70+)",       min: 70, max: Number.POSITIVE_INFINITY },
+];
+
+/**
+ * [V3.5-1] Categoría LED Coro 10K — tabla oficial de 5 en 5 años.
+ * Menores de 16 no figuran en la tabla: se conserva "Junior".
+ */
 export function calcularCategoriaLedCoro(
   edad: number,
   genero: "M" | "F",
@@ -124,15 +191,10 @@ export function calcularCategoriaLedCoro(
   if (movilidadReducida) return "Movilidad Reducida";
 
   const g = genero === "M" ? "Masculino" : "Femenino";
-  if (edad >= 30 && edad <= 34) return `Sub Master A ${g}`;
-  if (edad >= 35 && edad <= 39) return `Sub Master B ${g}`;
-  if (edad >= 40 && edad <= 44) return `Master A ${g}`;
-  if (edad >= 45 && edad <= 49) return `Master B ${g}`;
+  if (!Number.isFinite(edad) || edad < 16) return `Junior ${g}`;
 
-  // Mantener los tramos existentes sin mezclar 50-59 con Master B del afiche.
-  if (edad >= 50 && edad <= 59) return `50-59 ${g}`;
-  if (edad >= 80) return `80+ ${g}`;
-  return calcularCategoria(edad, genero, movilidadReducida);
+  const rango = LED_CORO_CATEGORIAS.find((c) => edad >= c.min && edad <= c.max);
+  return `${rango ? rango.nombre : "Master G (70+)"} ${g}`;
 }
 
 // ─── SCHEMA ZOD ─────────────────────────────────────────────────────────────
@@ -235,11 +297,22 @@ export interface RunnerResultData {
 export async function registerRunner(
   formData: RegistrationFormData
 ): Promise<RegistrationResult> {
-  const parsed = registrationSchema.parse(formData);
+  // [V3.5-3] safeParse: un dato inválido produce un mensaje legible para el
+  // usuario en lugar del JSON crudo de ZodError.
+  const resultado = registrationSchema.safeParse(formData);
+  if (!resultado.success) {
+    const issue = resultado.error.issues[0];
+    const campo = issue && issue.path.length > 0 ? String(issue.path[0]) : "";
+    const mensaje = issue?.message || "Datos de inscripción inválidos.";
+    throw new Error(campo ? `Dato inválido (${campo}): ${mensaje}` : mensaje);
+  }
+  const parsed = resultado.data;
   const edad   = calcularEdad(parsed.fechaNacimiento);
 
   // LED Coro 10K usa la regla oficial también si el formulario envía otro valor.
-  const aplicaCategoriaLedCoro = parsed.race_id && (parsed.modalidad ?? "10K") === "10K"
+  // [V3.5-1] La regla oficial es ahora la tabla de 5 en 5 años.
+  const aplicaCategoriaLedCoro = Boolean(parsed.race_id)
+    && (parsed.modalidad ?? "10K") === "10K"
     && isLedCoroRace(parsed.raceName);
   let categoria = parsed.categoria?.trim() || "";
   if (aplicaCategoriaLedCoro) {
@@ -289,10 +362,11 @@ export async function registerRunner(
     .from("runners")
     .insert([{
       // Datos personales
-      nombre:           parsed.nombre,
-      apellido:         parsed.apellido,
+      // [V3.5-4] Sin espacios sobrantes; email en minúsculas (índice único).
+      nombre:           parsed.nombre.trim(),
+      apellido:         parsed.apellido.trim(),
       cedula:           parsed.cedula,
-      email:            parsed.email,
+      email:            parsed.email.trim().toLowerCase(),
       telefono:         parsed.telefono || null,
       fecha_nacimiento: parsed.fechaNacimiento,
       genero:           parsed.genero,
@@ -350,13 +424,19 @@ export async function registerRunner(
 
 // ─── RESULTADOS POR DORSAL ──────────────────────────────────────────────────
 
-export async function getResultsByBib(bib: string): Promise<RunnerResultData> {
+/**
+ * @param bib     Número de dorsal (solo dígitos).
+ * @param raceId  [V3.5-5] Opcional. El dorsal es único POR carrera: si el mismo
+ *                número existe en varias carreras, pasar raceId garantiza el
+ *                corredor correcto. Sin raceId se prefiere el que tenga resultado.
+ */
+export async function getResultsByBib(bib: string, raceId?: string): Promise<RunnerResultData> {
   const bibLimpio = bib.trim();
   if (!/^\d+$/.test(bibLimpio)) throw new Error("Dorsal inválido.");
   const bibNum = Number(bibLimpio);
   if (!Number.isSafeInteger(bibNum) || bibNum <= 0) throw new Error("Dorsal inválido.");
 
-  const { data, error } = await supabase
+  let consulta = supabase
     .from("runners")
     .select(`
       nombre,
@@ -371,51 +451,63 @@ export async function getResultsByBib(bib: string): Promise<RunnerResultData> {
         ranking_categoria
       )
     `)
-    .eq("bib_number", bibNum)
-    .single();
+    .eq("bib_number", bibNum);
 
-  if (error) {
-    if (error.code === "PGRST116")
-      throw new Error("Dorsal no encontrado en la base de datos de inscritos.");
-    throw new Error(error.message);
+  if (typeof raceId === "string" && raceId) {
+    consulta = consulta.eq("race_id", raceId);
   }
+
+  // [V3.5-5] Sin .single(): varias carreras pueden compartir número de dorsal.
+  const { data, error } = await consulta.limit(25);
+
+  if (error) throw new Error(error.message);
+
+  const filas = (data as any[] | null) ?? [];
+  if (filas.length === 0) {
+    throw new Error("Dorsal no encontrado en la base de datos de inscritos.");
+  }
+
+  // race_results puede llegar como arreglo (1:N) u objeto (1:1).
+  const extraerResultado = (fila: any): any | null => {
+    const rr = fila?.race_results;
+    if (Array.isArray(rr)) return rr[0] ?? null;
+    return rr ?? null;
+  };
+
+  const runnerData = filas.find((f) => extraerResultado(f)) ?? filas[0];
+  const raceData   = extraerResultado(runnerData);
 
   const { count } = await supabase
     .from("race_results")
     .select("*", { count: "exact", head: true });
 
-  const runnerData = data as any;
-  const raceData =
-    runnerData.race_results && runnerData.race_results.length > 0
-      ? runnerData.race_results[0]
-      : null;
+  const base = {
+    bib:          String(runnerData.bib_number),
+    name:         `${runnerData.nombre} ${runnerData.apellido}`,
+    category:     runnerData.categoria,
+    totalRunners: count || 0,
+  };
 
   if (!raceData) {
     return {
-      bib:          runnerData.bib_number.toString(),
-      name:         `${runnerData.nombre} ${runnerData.apellido}`,
+      ...base,
       time:         null,
       pace:         null,
       rank:         null,
       categoryRank: null,
-      category:     runnerData.categoria,
-      totalRunners: count || 0,
       velocidadKmh: null,
     };
   }
 
-  const [hh, mm, ss] = raceData.tiempo_chip.split(":").map(Number);
-  const tiempoSeg = hh * 3600 + mm * 60 + ss;
+  // [V3.5-5] tiempo_chip nulo o mal formado ya no lanza excepción.
+  const tiempoSeg = tiempoChipASegundos(raceData.tiempo_chip);
 
   return {
-    bib:          runnerData.bib_number.toString(),
-    name:         `${runnerData.nombre} ${runnerData.apellido}`,
-    time:         raceData.tiempo_chip,
-    pace:         calcularPace(tiempoSeg, raceData.distancia_km),
-    rank:         raceData.ranking_general,
-    categoryRank: raceData.ranking_categoria,
-    category:     runnerData.categoria,
-    totalRunners: count || 0,
-    velocidadKmh: raceData.velocidad_kmh,
+    ...base,
+    time:         raceData.tiempo_chip ?? null,
+    pace:         tiempoSeg === null ? null : calcularPace(tiempoSeg, Number(raceData.distancia_km)),
+    rank:         raceData.ranking_general   ?? null,
+    categoryRank: raceData.ranking_categoria ?? null,
+    velocidadKmh: raceData.velocidad_kmh     ?? null,
   };
 }
