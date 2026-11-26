@@ -11,6 +11,11 @@
  * [V4.9-4] Telemetría UI: 20 FPS en lugar de re-renderizar a 60 FPS.
  * [V4.9-5] No modifica Cashea, WE CAN MOVE 3K, PDF, pagos, kits ni SQL.
  *
+ * CHANGELOG V4.9.4:
+ * [V4.9.4-1] Identifica inscripciones administrativas LED con sin_franela.
+ * [V4.9.4-2] Alerta visible en entrega de kits, listado, inspección y PDF.
+ * [V4.9.4-3] No altera inscripciones existentes ni otras carreras.
+ *
  * CHANGELOG V4.9.3:
  * [V4.9.3-1] Elimina comprobante_path del SELECT runners: columna ausente (42703).
  * [V4.9.3-2] Conserva comprobante_url y compatibilidad de esquemas.
@@ -165,6 +170,7 @@ interface Runner {
   email?: string;
   telefono?: string;
   talla_camiseta?: string;
+  sin_franela?: boolean; // Promoción LED: kit sin camiseta.
   referencia_pago?: string;
   banco_origen?: string | null; // [V4.8.2] Titular Cashea cuando es ese método
   created_at: string;
@@ -193,7 +199,7 @@ interface Runner {
 // la selección en tiempo de compilación. `.join(',')` la convierte en
 // `string` genérico y provoca `GenericStringError[]` / TS2352.
 const RUNNER_ADMIN_FIELDS =
-  'id,nombre,apellido,cedula,email,telefono,talla_camiseta,referencia_pago,banco_origen,created_at,bib_number,categoria,comprobante_url,pago_verificado,rfid_epc,kit_entregado,race_id,modalidad,genero,repr_nombre,repr_apellido,repr_cedula,repr_telefono,repr_email,repr_relacion' as const;
+  'id,nombre,apellido,cedula,email,telefono,talla_camiseta,sin_franela,referencia_pago,banco_origen,created_at,bib_number,categoria,comprobante_url,pago_verificado,rfid_epc,kit_entregado,race_id,modalidad,genero,repr_nombre,repr_apellido,repr_cedula,repr_telefono,repr_email,repr_relacion' as const;
 const RUNNERS_PAGE_SIZE = 500;
 
 // V4.9.3: Proyección ajustada al esquema real: comprobante_path no existe.
@@ -263,6 +269,11 @@ const CATEGORY_ORDER: string[] = [
 
 const esPagoCashea = (runner: Pick<Runner, "referencia_pago">): boolean =>
   /^CASHEA-/i.test(runner.referencia_pago || "");
+
+/** Identificador persistente de la promoción LED sin franela. */
+const hasNoShirt = (runner?: Pick<Runner, 'sin_franela' | 'talla_camiseta'> | null): boolean =>
+  runner?.sin_franela === true ||
+  (runner?.talla_camiseta || '').trim().toUpperCase() === 'SIN FRANELA';
 
 const getCategoryColor = (categoria: string): [number, number, number] => {
   const c = categoria.toLowerCase();
@@ -776,7 +787,7 @@ const generateCategoryPDF = (
         `${a.nombre} ${a.apellido}`.toUpperCase(),
         `V-${a.cedula}`,
         a.telefono || 'N/A',
-        a.talla_camiseta || 'N/A',
+        hasNoShirt(a) ? 'SIN FRANELA' : (a.talla_camiseta || 'N/A'),
         a.pago_verificado ? '✓' : '—',
         a.kit_entregado   ? '✓' : '—',
       ]),
@@ -1053,16 +1064,17 @@ const ModuloChequeoKits = ({ scope }: { scope: RaceScope }) => {
   const [activeRunner, setActiveRunner] = useState<Runner | null>(null);
   const [statusMsg, setStatusMsg]       = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [isLoading, setIsLoading]       = useState(false);
-  const [stats, setStats]               = useState({ total: 0, entregados: 0, pendientes: 0 });
+  const [stats, setStats]               = useState({ total: 0, entregados: 0, pendientes: 0, sinFranela: 0 });
   const bibRef = useRef<HTMLInputElement>(null);
 
   const fetchStats = useCallback(async () => {
-    let q = supabase.from('runners').select('kit_entregado');
+    let q = (supabase as any).from('runners').select('kit_entregado,sin_franela');
     q = applyScopeFilter(q, scope);
     const { data } = await q;
     if (data) {
-      const e = data.filter(r => r.kit_entregado).length;
-      setStats({ total: data.length, entregados: e, pendientes: data.length - e });
+      const e = data.filter((r: any) => r.kit_entregado).length;
+      const sinFranela = data.filter((r: any) => r.sin_franela === true).length;
+      setStats({ total: data.length, entregados: e, pendientes: data.length - e, sinFranela });
     }
   }, [scope.raceId, scope.legacy]);
 
@@ -1072,14 +1084,22 @@ const ModuloChequeoKits = ({ scope }: { scope: RaceScope }) => {
     if (e) e.preventDefault();
     if (!bibInput.trim()) return;
     setIsLoading(true); setStatusMsg(null); setActiveRunner(null);
-    let q = supabase.from('runners').select('id,bib_number,nombre,apellido,cedula,categoria,talla_camiseta,kit_entregado,pago_verificado').eq('bib_number', parseInt(bibInput, 10));
+    let q = (supabase as any).from('runners').select('id,bib_number,nombre,apellido,cedula,categoria,talla_camiseta,sin_franela,kit_entregado,pago_verificado').eq('bib_number', parseInt(bibInput, 10));
     q = applyScopeFilter(q, scope);
     const { data, error } = await q.maybeSingle();
     setIsLoading(false);
     if (error || !data) { setStatusMsg({ text: `Dorsal #${bibInput} no encontrado.`, type: 'error' }); return; }
     setActiveRunner(data as Runner);
-    if (data.kit_entregado) setStatusMsg({ text: `⚠️ El kit del Dorsal #${data.bib_number} ya fue entregado.`, type: 'error' });
-    else setStatusMsg({ text: 'Atleta identificado. Confirme la entrega.', type: 'info' });
+    if (data.kit_entregado) {
+      setStatusMsg({
+        text: `⚠️ El kit del Dorsal #${data.bib_number} ya fue entregado.${hasNoShirt(data) ? ' · PROMOCIÓN SIN FRANELA' : ''}`,
+        type: 'error',
+      });
+    } else if (hasNoShirt(data)) {
+      setStatusMsg({ text: 'PROMOCIÓN SIN FRANELA: entregar el kit sin camiseta.', type: 'info' });
+    } else {
+      setStatusMsg({ text: 'Atleta identificado. Confirme la entrega.', type: 'info' });
+    }
   };
 
   const confirmarEntrega = async () => {
@@ -1089,7 +1109,10 @@ const ModuloChequeoKits = ({ scope }: { scope: RaceScope }) => {
     setIsLoading(false);
     if (error) setStatusMsg({ text: `Error: ${error.message}`, type: 'error' });
     else {
-      setStatusMsg({ text: `✅ KIT ENTREGADO — #${activeRunner.bib_number} ${activeRunner.nombre} ${activeRunner.apellido}`, type: 'success' });
+      setStatusMsg({
+        text: `✅ KIT ENTREGADO${hasNoShirt(activeRunner) ? ' · SIN FRANELA' : ''} — #${activeRunner.bib_number} ${activeRunner.nombre} ${activeRunner.apellido}`,
+        type: 'success',
+      });
       setActiveRunner(null); setBibInput(''); fetchStats();
       setTimeout(() => { setStatusMsg(null); bibRef.current?.focus(); }, 2500);
     }
@@ -1107,10 +1130,11 @@ const ModuloChequeoKits = ({ scope }: { scope: RaceScope }) => {
 
   return (
     <div className="max-w-4xl mx-auto space-y-6 animate-in fade-in">
-      <div className="grid grid-cols-3 gap-4">
-        <div className="bg-black/40 border border-white/10 rounded-2xl p-6 text-center"><p className="text-[9px] text-gray-500 uppercase font-black mb-1">Total</p><p className="text-4xl font-black italic text-white">{stats.total}</p></div>
-        <div className="bg-black/40 border border-green-500/20 rounded-2xl p-6 text-center"><p className="text-[9px] text-gray-500 uppercase font-black mb-1">Entregados</p><p className="text-4xl font-black italic text-green-400">{stats.entregados}</p></div>
-        <div className="bg-black/40 border border-yellow-500/20 rounded-2xl p-6 text-center"><p className="text-[9px] text-gray-500 uppercase font-black mb-1">Pendientes</p><p className="text-4xl font-black italic text-yellow-400">{stats.pendientes}</p></div>
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div className="bg-black/40 border border-white/10 rounded-2xl p-5 text-center"><p className="text-[9px] text-gray-500 uppercase font-black mb-1">Total</p><p className="text-3xl font-black italic text-white">{stats.total}</p></div>
+        <div className="bg-black/40 border border-green-500/20 rounded-2xl p-5 text-center"><p className="text-[9px] text-gray-500 uppercase font-black mb-1">Entregados</p><p className="text-3xl font-black italic text-green-400">{stats.entregados}</p></div>
+        <div className="bg-black/40 border border-yellow-500/20 rounded-2xl p-5 text-center"><p className="text-[9px] text-gray-500 uppercase font-black mb-1">Pendientes</p><p className="text-3xl font-black italic text-yellow-400">{stats.pendientes}</p></div>
+        <div className="bg-black/40 border border-amber-500/30 rounded-2xl p-5 text-center"><p className="text-[9px] text-amber-300 uppercase font-black mb-1">Sin franela</p><p className="text-3xl font-black italic text-amber-300">{stats.sinFranela}</p></div>
       </div>
       <div className="bg-black/40 border border-white/10 rounded-2xl p-6">
         <div className="flex justify-between items-center mb-3"><p className="text-[10px] text-gray-400 font-black uppercase">Progreso de Entrega</p><p className="text-lg font-black italic text-white">{pct}%</p></div>
@@ -1146,10 +1170,22 @@ const ModuloChequeoKits = ({ scope }: { scope: RaceScope }) => {
                 </div>
               </div>
               <div className="bg-white/[0.02] border border-white/5 p-5 rounded-xl flex flex-col items-center justify-center">
-                <p className="text-[9px] text-gray-500 uppercase font-black mb-1">Talla</p>
-                <p className="text-4xl font-black italic text-amber-400">{activeRunner.talla_camiseta || 'N/A'}</p>
+                <p className="text-[9px] text-gray-500 uppercase font-black mb-1">Franela</p>
+                {hasNoShirt(activeRunner) ? (
+                  <p className="text-xl font-black italic text-amber-300 text-center">NO INCLUYE</p>
+                ) : (
+                  <p className="text-4xl font-black italic text-amber-400">{activeRunner.talla_camiseta || 'N/A'}</p>
+                )}
               </div>
             </div>
+            {hasNoShirt(activeRunner) && (
+              <div role="alert" className="rounded-xl border-2 border-amber-400/50 bg-amber-500/10 p-5 text-amber-200">
+                <div className="flex items-center gap-2 text-sm font-black uppercase tracking-wider">
+                  <AlertTriangle size={18} /> PROMOCIÓN — SIN FRANELA
+                </div>
+                <p className="mt-2 text-xs font-bold uppercase leading-relaxed">Esta inscripción no incluye camiseta. Entregar el resto del kit sin franela.</p>
+              </div>
+            )}
             <div className="flex gap-3">
               {!activeRunner.kit_entregado ? (
                 <button onClick={confirmarEntrega} disabled={isLoading}
@@ -1561,7 +1597,7 @@ const AtletasList = ({ scope, onUpdateCount }: { scope: RaceScope; onUpdateCount
     setAtletas([]);
 
     // Se preservan TODOS los inscritos del evento y su orden estable.
-    // La primera consulta usa los 26 campos actuales; si PostgREST confirma
+    // La primera consulta usa la proyección de campos administrativos actual; si PostgREST confirma
     // una columna opcional inexistente, se elimina SOLO esa columna y se reintenta.
     let columns = runnerAdminProjectionCache?.slice() ?? RUNNER_ADMIN_FIELDS.split(',');
     const missingColumns: string[] = [];
@@ -2122,6 +2158,11 @@ const AtletasList = ({ scope, onUpdateCount }: { scope: RaceScope; onUpdateCount
                           ADMIN
                         </span>
                       )}
+                      {hasNoShirt(a) && (
+                        <span className="text-[8px] font-black uppercase px-2 py-0.5 rounded-full border border-amber-400/50 bg-amber-500/10 text-amber-300">
+                          SIN FRANELA
+                        </span>
+                      )}
                       <GenderMismatchBadge runner={a} />
                     </div>
                     {esPagoCashea(a) && a.banco_origen?.trim() && (
@@ -2155,7 +2196,13 @@ const AtletasList = ({ scope, onUpdateCount }: { scope: RaceScope; onUpdateCount
                     )}
                   </td>
                   <td data-label="Teléfono" className="p-4"><div className="flex items-center gap-2 text-cyan-400 text-[10px] font-mono"><Phone size={12} />{a.telefono || 'SIN_TLF'}</div></td>
-                  <td data-label="Talla" className="p-4"><span className="text-xs font-mono bg-white/5 px-2 py-1 rounded border border-white/10 text-white">{a.talla_camiseta || 'N/A'}</span></td>
+                  <td data-label="Franela / Talla" className="p-4">
+                    {hasNoShirt(a) ? (
+                      <span className="text-[9px] font-black uppercase px-2 py-1 rounded border border-amber-400/50 bg-amber-500/10 text-amber-300">SIN FRANELA</span>
+                    ) : (
+                      <span className="text-xs font-mono bg-white/5 px-2 py-1 rounded border border-white/10 text-white">{a.talla_camiseta || 'N/A'}</span>
+                    )}
+                  </td>
                   <td data-label="Dorsal" className="p-4">
                     <div className="flex flex-col">
                       <span className="font-bold text-white">{a.bib_number ? `#${a.bib_number}` : <Clock size={14} className="text-yellow-500/50" />}</span>
@@ -2379,9 +2426,12 @@ const AtletasList = ({ scope, onUpdateCount }: { scope: RaceScope; onUpdateCount
                   <p className="text-gray-500 text-[9px] uppercase">Teléfono</p>
                   <p className="text-white font-mono">{selectedAtleta.telefono || 'SIN REGISTRO'}</p>
                 </div>
-                <div className="bg-white/[0.03] p-4 rounded-xl border border-white/5">
-                  <p className="text-gray-500 text-[9px] uppercase">Talla</p>
-                  <p className="text-white font-mono uppercase">{selectedAtleta.talla_camiseta || 'N/A'}</p>
+                <div className={`p-4 rounded-xl border ${hasNoShirt(selectedAtleta) ? 'border-amber-400/40 bg-amber-500/10' : 'border-white/5 bg-white/[0.03]'}`}>
+                  <p className={`text-[9px] uppercase ${hasNoShirt(selectedAtleta) ? 'text-amber-300' : 'text-gray-500'}`}>Franela / Talla</p>
+                  <p className={`font-mono uppercase ${hasNoShirt(selectedAtleta) ? 'text-amber-200 font-black' : 'text-white'}`}>
+                    {hasNoShirt(selectedAtleta) ? 'PROMOCIÓN — SIN FRANELA' : (selectedAtleta.talla_camiseta || 'N/A')}
+                  </p>
+                  {hasNoShirt(selectedAtleta) && <p className="mt-1 text-[10px] text-amber-200/80">Entregar el kit sin camiseta.</p>}
                 </div>
                 {esPagoCashea(selectedAtleta) && (
                   <div className="p-4 rounded-xl border border-[#FCD34D]/30 bg-[#FCD34D]/[0.06] text-xs space-y-2">
@@ -3222,16 +3272,63 @@ export default function AdminDashboard() {
                 </section>
                 <AtletasList key={raceScope.raceId ?? raceScope.name} scope={raceScope} onUpdateCount={updateTotals} />
               </>
-            )}
+             )}
             {activeTab === 'kit_delivery' && <ModuloEntregaKits scope={raceScope} />}
-            {activeTab === 'kit_chequeo'  && <ModuloChequeoKits scope={raceScope} />}
-            {activeTab === 'telemetry'    && <TelemetryModule scope={raceScope} />}
-            {/* [V4.2-4] ModuloInscripcionAdmin recibe scope */}
-            {activeTab === 'inscripcion'  && <ModuloInscripcionAdmin scope={raceScope} />}
-            {activeTab === 'menores'      && <ModuloRepresentantes scope={raceScope} />}
-            {activeTab === 'teams'        && <EscuadronesList scope={raceScope} />}
-            {activeTab === 'race_config'  && <div className="grid grid-cols-1 lg:grid-cols-2 gap-12"><RaceForm /><RouteConfig /></div>}
-            {activeTab === 'results'      && <div className="animate-in fade-in"><ResultsTable /></div>}
+            {activeTab === 'kit_chequeo' && <ModuloChequeoKits scope={raceScope} />}
+            {activeTab === 'telemetry' && <TelemetryModule scope={raceScope} />}
+            {activeTab === 'inscripcion' && <ModuloInscripcionAdmin scope={raceScope} />}
+            {activeTab === 'menores' && <ModuloRepresentantes scope={raceScope} />}
+            {activeTab === 'teams' && <EscuadronesList scope={raceScope} />}
+
+            {activeTab === 'race_config' && (
+              <div className="space-y-8 animate-in fade-in">
+                <section className="bg-black/40 border border-white/10 rounded-2xl p-6">
+                  <div className="mb-5">
+                    <h2 className="text-xl font-black uppercase italic text-white">Crear / configurar carrera</h2>
+                    <p className="text-[10px] uppercase tracking-widest text-gray-500 mt-1">
+                      Administración de eventos · {raceScope.name}
+                    </p>
+                  </div>
+                  {React.createElement(RaceForm as React.ComponentType<any>, {
+                    scope: raceScope,
+                    raceScope,
+                    race: raceScope,
+                    raceId: raceScope.raceId,
+                    raceName: raceScope.name,
+                    onCreated: () => window.location.reload(),
+                    onRaceCreated: () => window.location.reload(),
+                    onSuccess: () => window.location.reload(),
+                  })}
+                </section>
+                <section className="bg-black/40 border border-white/10 rounded-2xl p-6">
+                  <div className="mb-5">
+                    <h2 className="text-xl font-black uppercase italic text-white">Ruta del evento</h2>
+                    <p className="text-[10px] uppercase tracking-widest text-gray-500 mt-1">
+                      Configuración de recorrido · {raceScope.name}
+                    </p>
+                  </div>
+                  {React.createElement(RouteConfig as React.ComponentType<any>, {
+                    scope: raceScope,
+                    raceScope,
+                    race: raceScope,
+                    raceId: raceScope.raceId,
+                    raceName: raceScope.name,
+                  })}
+                </section>
+              </div>
+            )}
+
+            {activeTab === 'results' && (
+              <section className="animate-in fade-in">
+                {React.createElement(ResultsTable as React.ComponentType<any>, {
+                  scope: raceScope,
+                  raceScope,
+                  race: raceScope,
+                  raceId: raceScope.raceId,
+                  raceName: raceScope.name,
+                })}
+              </section>
+            )}
           </>
         )}
       </main>
