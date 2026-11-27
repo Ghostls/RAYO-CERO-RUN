@@ -1,22 +1,24 @@
 /**
  * RAYOCERO — MÓDULO INSCRIPCIÓN ADMIN
- * Build: V2.1 — VALKYRON HQ (FIX EMAIL DUPLICADO)
+ * Build: V2.2 — VALKYRON HQ (LED 5K PERSISTENCE FIX)
  * CEO: Lualdo Sciscioli | Valkyron Group
  * REGLA DE ORO: Evolución sin Destrucción. Código completo. Copy-paste ready.
  *
- * CHANGELOG V2.1:
- * [V2.1-1] Se agrega validación de email duplicado (misma carrera) antes
- *          del insert. Evita el error 23505 de clave única 'uniq_email_por_carrera'.
- * [V2.1-2] Manejo específico del error 23505 en el catch: muestra mensaje
- *          claro "El email ya está registrado para esta carrera".
+ * CHANGELOG V2.2:
+ * [V2.2-1] LED CORO: la caminata se persiste como modalidad 5K.
+ * [V2.2-2] Categoría fija Caminata Recreativa 5K para la modalidad LED 5K.
+ * [V2.2-3] Eventos no LED conservan su modalidad 4K sin cambios.
+ * [V2.2-4] Validación de scope, errores de consultas y campos normalizados.
+ * [V2.2-5] Etiquetas de éxito y selector dinámicos según la carrera activa.
+ * [V2.2-6] Bloqueo contra doble envío y validaciones de fecha/email/teléfono.
  * 
  * Base V2.0:
  * [V2-1] Recibe `scope: RaceScope` como prop — la inscripción admin queda
  *        vinculada a la carrera activa seleccionada en el AdminDashboard.
- * [V2-2] Campo `modalidad` agregado al formulario — selector 10K / 4K.
+ * [V2-2] Campo `modalidad` agregado al formulario — selector según carrera.
  * [V2-3] Bib number calculado POR CARRERA, no global.
  * [V2-4] Check de cédula duplicada SCOPED POR RACE_ID.
- * [V2-5] Categorías completadas: Junior (13-15), Caminata Recreativa 4K.
+ * [V2-5] Categorías completadas: Junior (13-15), caminatas 4K/5K.
  * [V2-6] Badge de carrera activa en el header.
  * [V2-7] Sin comprobante de pago — referencia_pago = 'INSCRIPCION_ADMIN'.
  */
@@ -49,13 +51,15 @@ const calcularCategoria = (
   edad: number,
   genero: 'M' | 'F',
   movilidadReducida: boolean,
-  modalidad: '10K' | '4K',
+  modalidad: '10K' | '4K' | '5K',
   aplicaCategoriaLedCoro: boolean,
 ): string => {
+  // En LED CORO, 5K es la modalidad oficial de caminata recreativa.
+  if (modalidad === '5K') return 'Caminata Recreativa 5K';
   if (aplicaCategoriaLedCoro) return calcularCategoriaLedCoro(edad, genero, movilidadReducida);
   if (movilidadReducida) return 'Movilidad Reducida';
-  // [V2-5] Caminata 4K = categoría fija independiente de edad/genero
-  if (modalidad === '4K')  return 'Caminata Recreativa 4K';
+  // Los eventos anteriores conservan su caminata 4K.
+  if (modalidad === '4K') return 'Caminata Recreativa 4K';
 
   const g = genero === 'M' ? 'Masculino' : 'Femenino';
   if (edad >= 13 && edad <= 15) return `Junior ${g}`;      // [V2-5] Junior agregado
@@ -72,7 +76,7 @@ const calcularCategoria = (
 
 /* ─── Types ──────────────────────────────────────────────────── */
 
-type Modalidad = '10K' | '4K';
+type Modalidad = '10K' | '4K' | '5K';
 
 interface FormData {
   nombre:              string;
@@ -131,7 +135,16 @@ function InscripcionDeCorredor({ scope }: Props) {
   const update = (field: keyof FormData, value: string | boolean) =>
     setForm(f => ({ ...f, [field]: value }));
 
-  const aplicaCategoriaLedCoro = !scope.legacy && form.modalidad === '10K' && isLedCoroRace(scope.name);
+  // La modalidad disponible depende del evento: LED CORO usa 10K/5K;
+  // los eventos históricos mantienen 10K/4K.
+  const esLedCoro = !scope.legacy && isLedCoroRace(scope.name);
+  const modalidadesDisponibles: readonly Modalidad[] = esLedCoro
+    ? ['10K', '5K']
+    : ['10K', '4K'];
+
+  // Evita que un valor heredado/incompatible pueda guardarse en otra carrera.
+  const modalidadValida = modalidadesDisponibles.includes(form.modalidad as Modalidad);
+  const aplicaCategoriaLedCoro = esLedCoro && form.modalidad === '10K';
   const resolverEdad = aplicaCategoriaLedCoro ? calcularEdadCivil : calcularEdad;
   const age      = form.fechaNacimiento ? resolverEdad(form.fechaNacimiento) : null;
   const esMenor  = age !== null && age < 13;   // [V2-5] mínimo 13 para Junior
@@ -141,20 +154,37 @@ function InscripcionDeCorredor({ scope }: Props) {
     )
     : null;
 
-  const canSubmit =
-    form.nombre && form.apellido && form.cedula && form.email &&
-    form.telefono && form.fechaNacimiento && form.genero &&
-    form.talla && form.modalidad &&
-    form.contactoEmergencia && form.telefonoEmergencia &&
-    !esMenor && !isSubmitting;
+  const fechaNacimientoValida = (() => {
+    if (!form.fechaNacimiento) return false;
+    const fecha = new Date(`${form.fechaNacimiento}T00:00:00`);
+    return !Number.isNaN(fecha.getTime()) && fecha <= new Date();
+  })();
+  const emailValido = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim());
+  const canSubmit = Boolean(
+    form.nombre.trim() && form.apellido.trim() && form.cedula.replace(/\D/g, '').length >= 4 &&
+    emailValido && form.telefono.trim() && fechaNacimientoValida &&
+    form.genero && form.talla && form.modalidad && modalidadValida &&
+    form.contactoEmergencia.trim() && form.telefonoEmergencia.trim() &&
+    !esMenor && !isSubmitting
+  );
 
   /* ── isCoroRace para label visual ── */
   const isCoroRace = scope.name.toLowerCase().includes('coro') || scope.name.includes('499');
   const raceLabel = scope.name.toUpperCase();
+  const modalidadCaminata = esLedCoro ? '5K' : '4K';
+  const etiquetaCaminata = `${modalidadCaminata} Caminata`;
 
   /* ── Submit ── */
   const handleSubmit = useCallback(async () => {
     if (!canSubmit || !categoria || !form.modalidad) return;
+    if (!scope.legacy && !scope.raceId) {
+      setError('No se puede registrar: la carrera activa no tiene un identificador válido.');
+      return;
+    }
+    if (!modalidadesDisponibles.includes(form.modalidad)) {
+      setError('La modalidad seleccionada no corresponde a la carrera activa. Selecciónala nuevamente.');
+      return;
+    }
     setIsSub(true);
     setError(null);
 
@@ -174,7 +204,8 @@ function InscripcionDeCorredor({ scope }: Props) {
         cedulaDupQuery = cedulaDupQuery.eq('race_id', scope.raceId);
       }
 
-      const { data: existingCedula } = await cedulaDupQuery.maybeSingle();
+      const { data: existingCedula, error: cedulaQueryError } = await cedulaDupQuery.maybeSingle();
+      if (cedulaQueryError) throw cedulaQueryError;
 
       if (existingCedula) {
         setError(
@@ -197,7 +228,8 @@ function InscripcionDeCorredor({ scope }: Props) {
         emailDupQuery = emailDupQuery.eq('race_id', scope.raceId);
       }
 
-      const { data: existingEmail } = await emailDupQuery.maybeSingle();
+      const { data: existingEmail, error: emailQueryError } = await emailDupQuery.maybeSingle();
+      if (emailQueryError) throw emailQueryError;
 
       if (existingEmail) {
         setError(
@@ -221,7 +253,8 @@ function InscripcionDeCorredor({ scope }: Props) {
         bibQuery = bibQuery.eq('race_id', scope.raceId);
       }
 
-      const { data: lastRunner } = await bibQuery.maybeSingle();
+      const { data: lastRunner, error: bibQueryError } = await bibQuery.maybeSingle();
+      if (bibQueryError) throw bibQueryError;
       const nextBib = (Number(lastRunner?.bib_number) || 0) + 1;
 
       // [V2-1][V2-2][V2-7] Insert con race_id, modalidad y referencia_pago admin
@@ -238,7 +271,8 @@ function InscripcionDeCorredor({ scope }: Props) {
           talla_camiseta:       form.talla,
           movilidadReducida:    form.movilidadReducida,
           categoria:            categoria,
-          modalidad:            form.modalidad,    // [V2-2]
+          // LED CORO caminata se guarda como 5K; eventos legacy conservan 4K.
+          modalidad:            form.modalidad,
           bib_number:           nextBib,
           contacto_emergencia:  form.contactoEmergencia,
           telefono_emergencia:  form.telefonoEmergencia,
@@ -256,7 +290,14 @@ function InscripcionDeCorredor({ scope }: Props) {
       if (insertError) {
         // [V2.1-2] Manejo específico del error 23505
         if (insertError.code === '23505') {
-          throw new Error('El email ya está registrado para esta carrera. Verifica los datos.');
+          const detalle = String(insertError.message || '').toLowerCase();
+          if (detalle.includes('email') || detalle.includes('uniq_email')) {
+            throw new Error('El email ya está registrado para esta carrera. Verifica los datos.');
+          }
+          if (detalle.includes('cedula') || detalle.includes('cédula')) {
+            throw new Error('La cédula ya está registrada para esta carrera.');
+          }
+          throw new Error('Ya existe un registro con uno de estos datos únicos. Verifica cédula y email.');
         }
         throw insertError;
       }
@@ -274,7 +315,7 @@ function InscripcionDeCorredor({ scope }: Props) {
     } finally {
       setIsSub(false);
     }
-  }, [canSubmit, categoria, form, scope, raceLabel]);
+  }, [canSubmit, categoria, form, scope, raceLabel, modalidadesDisponibles]);
 
   /* ── Styles ── */
   const inputClass =
@@ -328,7 +369,7 @@ function InscripcionDeCorredor({ scope }: Props) {
               <p className="text-green-400/60 text-[10px] uppercase tracking-widest mt-1">
                 {success.categoria}
                 <span className="ml-3 px-2 py-0.5 rounded-full border border-current/30 bg-current/10">
-                  {success.modalidad === '10K' ? '🏃 10K' : '🚶 4K'}
+                  {success.modalidad === '10K' ? '🏃 10K' : `🚶 ${success.modalidad}`}
                 </span>
                 <span className="ml-2 opacity-50">· {raceLabel}</span>
               </p>
@@ -411,9 +452,9 @@ function InscripcionDeCorredor({ scope }: Props) {
           </div>
           <div className="grid grid-cols-2 gap-4">
             {([
-              { val: '10K', emoji: '🏃', label: '10K Carrera', color: '#00d4c8', bg: 'rgba(0,212,200,0.08)', border: 'rgba(0,212,200,0.25)' },
-              { val: '4K',  emoji: '🚶', label: '4K Caminata', color: '#fbbf24', bg: 'rgba(251,191,36,0.08)', border: 'rgba(251,191,36,0.25)' },
-            ] as const).map(opt => {
+              { val: '10K' as const, emoji: '🏃', label: '10K Carrera', color: '#00d4c8', bg: 'rgba(0,212,200,0.08)', border: 'rgba(0,212,200,0.25)' },
+              { val: modalidadCaminata, emoji: '🚶', label: etiquetaCaminata, color: '#fbbf24', bg: 'rgba(251,191,36,0.08)', border: 'rgba(251,191,36,0.25)' },
+            ]).map(opt => {
               const active = form.modalidad === opt.val;
               return (
                 <button
@@ -533,7 +574,7 @@ function InscripcionDeCorredor({ scope }: Props) {
                     : { background: 'rgba(251,191,36,0.08)', borderColor: 'rgba(251,191,36,0.25)', color: '#fbbf24' }
                   }
                 >
-                  {form.modalidad === '10K' ? '🏃 10K' : '🚶 4K'}
+                  {form.modalidad === '10K' ? '🏃 10K' : `🚶 ${form.modalidad}`}
                 </span>
               )}
             </div>
@@ -590,8 +631,7 @@ function InscripcionDeCorredor({ scope }: Props) {
           >
             {isSubmitting
               ? <><RefreshCw size={14} className="animate-spin" /> Registrando...</>
-              : <><UserPlus size={14} /> Confirmar Inscripción</>
-            }
+              : <><UserPlus size={14} /> Registrar atleta</>}
           </button>
         </div>
       </div>

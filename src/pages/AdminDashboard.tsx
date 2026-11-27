@@ -16,6 +16,14 @@
  * [V4.9.4-2] Alerta visible en entrega de kits, listado, inspección y PDF.
  * [V4.9.4-3] No altera inscripciones existentes ni otras carreras.
  *
+ * CHANGELOG V4.10 — PDF AGE / GENDER:
+ * [V4.10-1] Incluye fecha_nacimiento en la proyección opcional de runners.
+ * [V4.10-2] Calcula edad a la fecha oficial de la carrera (fallback: hoy).
+ * [V4.10-3] PDF por defecto seccionado por género y edad exacta.
+ * [V4.10-4] Todas las modalidades de PDF incorporan columnas Edad y Género.
+ * [V4.10-5] Mantiene reportes por categoría, categoría específica y general.
+ * [V4.10-6] Fechas inválidas/faltantes aparecen como N/D, sin detener la exportación.
+ *
  * CHANGELOG V4.9.3:
  * [V4.9.3-1] Elimina comprobante_path del SELECT runners: columna ausente (42703).
  * [V4.9.3-2] Conserva comprobante_url y compatibilidad de esquemas.
@@ -170,6 +178,7 @@ interface Runner {
   email?: string;
   telefono?: string;
   talla_camiseta?: string;
+  fecha_nacimiento?: string | null; // Edad calculada desde la fecha de nacimiento.
   sin_franela?: boolean; // Promoción LED: kit sin camiseta.
   referencia_pago?: string;
   banco_origen?: string | null; // [V4.8.2] Titular Cashea cuando es ese método
@@ -199,7 +208,7 @@ interface Runner {
 // la selección en tiempo de compilación. `.join(',')` la convierte en
 // `string` genérico y provoca `GenericStringError[]` / TS2352.
 const RUNNER_ADMIN_FIELDS =
-  'id,nombre,apellido,cedula,email,telefono,talla_camiseta,sin_franela,referencia_pago,banco_origen,created_at,bib_number,categoria,comprobante_url,pago_verificado,rfid_epc,kit_entregado,race_id,modalidad,genero,repr_nombre,repr_apellido,repr_cedula,repr_telefono,repr_email,repr_relacion' as const;
+  'id,nombre,apellido,cedula,email,telefono,talla_camiseta,fecha_nacimiento,sin_franela,referencia_pago,banco_origen,created_at,bib_number,categoria,comprobante_url,pago_verificado,rfid_epc,kit_entregado,race_id,modalidad,genero,repr_nombre,repr_apellido,repr_cedula,repr_telefono,repr_email,repr_relacion' as const;
 const RUNNERS_PAGE_SIZE = 500;
 
 // V4.9.3: Proyección ajustada al esquema real: comprobante_path no existe.
@@ -275,6 +284,102 @@ const hasNoShirt = (runner?: Pick<Runner, 'sin_franela' | 'talla_camiseta'> | nu
   runner?.sin_franela === true ||
   (runner?.talla_camiseta || '').trim().toUpperCase() === 'SIN FRANELA';
 
+/**
+ * Parse PostgreSQL DATE values without UTC day-shifts. Also accepts DD/MM/YYYY
+ * because some legacy records were captured in Venezuelan date format.
+ */
+const parseLocalDate = (value?: string | null): Date | null => {
+  if (!value || typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw) return null;
+
+  let year: number;
+  let month: number;
+  let day: number;
+  let match = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    year = Number(match[1]);
+    month = Number(match[2]);
+    day = Number(match[3]);
+  } else {
+    match = raw.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/);
+    if (!match) return null;
+    day = Number(match[1]);
+    month = Number(match[2]);
+    year = Number(match[3]);
+  }
+
+  const parsed = new Date(year, month - 1, day);
+  if (parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== day) return null;
+  return parsed;
+};
+
+const getRunnerAge = (birthDate?: string | null, referenceDate?: string | null): number | null => {
+  const birth = parseLocalDate(birthDate);
+  const reference = parseLocalDate(referenceDate) ?? new Date();
+  if (!birth || birth > reference) return null;
+
+  let age = reference.getFullYear() - birth.getFullYear();
+  const beforeBirthday = reference.getMonth() < birth.getMonth() ||
+    (reference.getMonth() === birth.getMonth() && reference.getDate() < birth.getDate());
+  if (beforeBirthday) age -= 1;
+  return age >= 0 ? age : null;
+};
+
+const getGenderLabel = (gender?: string | null): string => {
+  const normalized = (gender || '').trim().toUpperCase();
+  if (['M', 'MASCULINO', 'HOMBRE', 'VARON', 'VARÓN'].includes(normalized)) return 'MASCULINO';
+  if (['F', 'FEMENINO', 'MUJER'].includes(normalized)) return 'FEMENINO';
+  return 'NO REGISTRADO';
+};
+
+const formatAge = (runner: Runner, referenceDate?: string | null): string => {
+  const age = getRunnerAge(runner.fecha_nacimiento, referenceDate);
+  return age === null ? 'N/D' : String(age);
+};
+
+interface RunnerPDFSection {
+  key: string;
+  label: string;
+  runners: Runner[];
+  color: [number, number, number];
+}
+
+const buildAgeGenderSections = (runners: Runner[], referenceDate?: string | null): RunnerPDFSection[] => {
+  const grouped = new Map<string, RunnerPDFSection>();
+  for (const runner of runners) {
+    const gender = getGenderLabel(runner.genero);
+    const age = getRunnerAge(runner.fecha_nacimiento, referenceDate);
+    const ageLabel = age === null ? 'EDAD NO REGISTRADA' : `${age} AÑOS`;
+    const key = `${gender}|${age === null ? 'NA' : age}`;
+    const color: [number, number, number] = gender === 'FEMENINO'
+      ? [244, 114, 182]
+      : gender === 'MASCULINO' ? [34, 211, 238] : [156, 163, 175];
+    const section = grouped.get(key) ?? {
+      key,
+      label: `${gender} · ${ageLabel}`,
+      runners: [],
+      color,
+    };
+    section.runners.push(runner);
+    grouped.set(key, section);
+  }
+
+  const genderOrder: Record<string, number> = { FEMENINO: 0, MASCULINO: 1, 'NO REGISTRADO': 2 };
+  return [...grouped.values()].sort((a, b) => {
+    const genderA = a.label.split(' · ')[0];
+    const genderB = b.label.split(' · ')[0];
+    const genderDiff = (genderOrder[genderA] ?? 9) - (genderOrder[genderB] ?? 9);
+    if (genderDiff !== 0) return genderDiff;
+    const ageA = Number(a.key.split('|')[1]);
+    const ageB = Number(b.key.split('|')[1]);
+    if (!Number.isFinite(ageA) && !Number.isFinite(ageB)) return 0;
+    if (!Number.isFinite(ageA)) return 1;
+    if (!Number.isFinite(ageB)) return -1;
+    return ageA - ageB;
+  });
+};
+
 const getCategoryColor = (categoria: string): [number, number, number] => {
   const c = categoria.toLowerCase();
   if (c.includes('movilidad'))  return [168, 85, 247];
@@ -344,6 +449,7 @@ export interface RaceScope {
   legacy: boolean;
   name: string;
   isActive: boolean;
+  raceDate?: string | null; // Fecha oficial del evento: referencia para calcular edad.
 }
 
 /**
@@ -416,6 +522,7 @@ const RaceScopeBar = ({ scope, onChange }: { scope: RaceScope | null; onChange: 
             legacy:   isLegacyRace(activa.name),
             name:     activa.name,
             isActive: !!activa.inscripciones_abiertas,
+            raceDate: activa.date ?? null,
           });
         }
       } catch (err) { console.error('[MIA] RaceScopeBar:', err); }
@@ -447,7 +554,7 @@ const RaceScopeBar = ({ scope, onChange }: { scope: RaceScope | null; onChange: 
         return (
           <button
             key={r.id}
-            onClick={() => onChange({ raceId: r.id, legacy, name: r.name, isActive: !!r.inscripciones_abiertas })}
+            onClick={() => onChange({ raceId: r.id, legacy, name: r.name, isActive: !!r.inscripciones_abiertas, raceDate: r.date ?? null })}
             className={`px-5 py-2.5 rounded-xl font-black uppercase text-[10px] tracking-widest transition-all flex items-center gap-2 border ${
               selected
                 ? r.inscripciones_abiertas ? activeColor : archiveColor
@@ -611,13 +718,13 @@ const getComprobantePublicUrl = async (
 /* PDF EXPORT — [V4.2-2] Coro 499 header + footer                */
 /* ────────────────────────────────────────────────────────────── */
 
-type PDFMode            = 'segmented' | 'specific' | 'general';
+type PDFMode            = 'age_gender' | 'segmented' | 'specific' | 'general';
 type PDFModalidadFilter = 'todos' | '10K' | '4K' | '5K'; // [V4.4-4] + '5K'
 
 interface PDFExportModalProps {
   atletas: Runner[];
   raceName: string;
-  scope: RaceScope;       // [V4.2-2] scope para detectar Coro 499
+  scope: RaceScope;
   onClose: () => void;
 }
 
@@ -626,206 +733,226 @@ const generateCategoryPDF = (
   selectedCategories: string[],
   mode: PDFMode,
   raceName: string,
-  scope: RaceScope,       // [V4.2-2]
+  scope: RaceScope,
 ) => {
-  const doc   = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  if (atletas.length === 0) {
+    alert('No hay corredores para generar el PDF.');
+    return;
+  }
+
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const pageW = doc.internal.pageSize.getWidth();
   const pageH = doc.internal.pageSize.getHeight();
+  const referenceDate = parseLocalDate(scope.raceDate) ?? new Date();
+  const referenceDateLabel = referenceDate.toLocaleDateString('es-VE');
 
   const origAdd = doc.addPage.bind(doc);
-  (doc as any).addPage = function (...a: any[]) {
-    origAdd(...a);
+  (doc as any).addPage = function (...args: any[]) {
+    origAdd(...args);
     this.setFillColor(5, 5, 5);
     this.rect(0, 0, pageW, pageH, 'F');
     return this;
   };
+
+  const isCoro = isCoroScope(scope);
+  const coroLabel = 'CORO 499';
+  const accentR = isCoro ? 220 : 34;
+  const accentG = isCoro ? 38 : 211;
+  const accentB = isCoro ? 38 : 238;
+
+  // Construir secciones sin alterar el conjunto de corredores seleccionado.
+  let sections: RunnerPDFSection[] = [];
+  if (mode === 'age_gender') {
+    sections = buildAgeGenderSections(atletas, scope.raceDate);
+  } else if (mode === 'general') {
+    sections = [{
+      key: 'ALL',
+      label: 'LISTADO GENERAL DE ATLETAS',
+      runners: [...atletas],
+      color: [34, 211, 238],
+    }];
+  } else {
+    const categories = mode === 'specific'
+      ? selectedCategories.slice(0, 1)
+      : selectedCategories;
+    sections = categories.map(category => ({
+      key: category,
+      label: category,
+      runners: atletas.filter(a => (a.categoria || 'Sin categoría') === category),
+      color: getCategoryColor(category),
+    })).filter(section => section.runners.length > 0);
+  }
+
+  if (sections.length === 0) {
+    alert('No hay secciones con corredores para exportar.');
+    return;
+  }
+
+  // ── PORTADA ───────────────────────────────────────────────────
   doc.setFillColor(5, 5, 5);
   doc.rect(0, 0, pageW, pageH, 'F');
-
-  const categoryCounts: Record<string, number> = {};
-  atletas.forEach(a => {
-    const c = a.categoria || 'Sin categoría';
-    categoryCounts[c] = (categoryCounts[c] || 0) + 1;
-  });
-
-  // ── [V4.2-2] Detección de carrera Coro 499 ([V4.4-FIX1] excluye LED) ──
-  const isCoro     = isCoroScope(scope);
-  const coroLabel  = 'CORO 499';
-  const accentR    = isCoro ? 220 : 34;
-  const accentG    = isCoro ? 38  : 211;
-  const accentB    = isCoro ? 38  : 238;
-
-  // Logo
   try {
     const img = new Image();
     img.src = logoPrincipal;
-    doc.addImage(img, 'PNG', pageW / 2 - 20, 12, 40, 14);
+    doc.addImage(img, 'PNG', pageW / 2 - 20, 8, 40, 14);
   } catch {}
 
-  // "RAYOCERO" — siempre en cyan
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(32);
+  doc.setFontSize(30);
   doc.setTextColor(34, 211, 238);
-  doc.text('RAYOCERO', pageW / 2, 40, { align: 'center' });
-
-  let headerBottomY: number;
+  doc.text('RAYOCERO', pageW / 2, 30, { align: 'center' });
 
   if (isCoro) {
-    // [V4.2-2] "CORO 499" en rojo grande debajo de RAYOCERO
-    doc.setFontSize(24);
+    doc.setFontSize(18);
     doc.setTextColor(220, 38, 38);
-    doc.text(coroLabel, pageW / 2, 51, { align: 'center' });
-
-    doc.setFontSize(9);
-    doc.setTextColor(160, 160, 160);
-    doc.setFont('helvetica', 'normal');
-    doc.text(raceName.toUpperCase(), pageW / 2, 59, { align: 'center' });
-
-    doc.setFontSize(8);
-    doc.setTextColor(120, 120, 120);
-    doc.text('Valkyron Group', pageW / 2, 65, { align: 'center' });
-    headerBottomY = 70;
-  } else {
-    doc.setFontSize(12);
-    doc.setTextColor(200, 200, 200);
-    doc.setFont('helvetica', 'normal');
-    doc.text(raceName.toUpperCase(), pageW / 2, 50, { align: 'center' });
-
-    doc.setFontSize(9);
-    doc.setTextColor(120, 120, 120);
-    doc.text('Valkyron Group', pageW / 2, 56, { align: 'center' });
-    headerBottomY = 64;
+    doc.text(coroLabel, pageW / 2, 38, { align: 'center' });
   }
 
-  // Línea divisora en color de la carrera
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(190, 190, 190);
+  doc.text(raceName.toUpperCase().substring(0, 100), pageW / 2, isCoro ? 45 : 39, { align: 'center' });
+  doc.setFontSize(8);
+  doc.setTextColor(120, 120, 120);
+  doc.text('Valkyron Group', pageW / 2, isCoro ? 50 : 44, { align: 'center' });
+
   doc.setDrawColor(accentR, accentG, accentB);
   doc.setLineWidth(0.5);
-  doc.line(20, headerBottomY, pageW - 20, headerBottomY);
+  doc.line(14, 54, pageW - 14, 54);
 
-  // Título del reporte
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(15);
+  doc.setFontSize(14);
   doc.setTextColor(255, 255, 255);
-  const title =
-    mode === 'segmented' ? 'REPORTE SEGMENTADO POR CATEGORÍA'
-    : mode === 'specific' ? `CATEGORÍA: ${selectedCategories[0]?.toUpperCase() ?? ''}`
-    : 'LISTADO GENERAL DE ATLETAS';
-  doc.text(title, pageW / 2, headerBottomY + 10, { align: 'center' });
+  const title = mode === 'age_gender'
+    ? 'REPORTE SECCIONADO POR EDAD Y GÉNERO'
+    : mode === 'segmented'
+      ? 'REPORTE SEGMENTADO POR CATEGORÍA'
+      : mode === 'specific'
+        ? `CATEGORÍA: ${selectedCategories[0]?.toUpperCase() ?? ''}`
+        : 'LISTADO GENERAL DE ATLETAS';
+  doc.text(title, pageW / 2, 64, { align: 'center' });
 
-  const totalF = atletas.filter(a => selectedCategories.includes(a.categoria || 'Sin categoría')).length;
-  const pagF   = atletas.filter(a => selectedCategories.includes(a.categoria || 'Sin categoría') && a.pago_verificado).length;
-
-  doc.setFontSize(9);
-  doc.setTextColor(156, 163, 175);
-  doc.text(`Total: ${totalF}`, 14, headerBottomY + 18);
-  doc.text(`Pagos verificados: ${pagF}`, 14, headerBottomY + 23);
-  doc.text(`Generado: ${new Date().toLocaleString('es-VE')}`, pageW - 14, headerBottomY + 18, { align: 'right' });
-
-  // [V4.2-2] Carrera en esquina derecha del header stat
+  const paidCount = atletas.filter(a => a.pago_verificado).length;
+  const noBirthDateCount = atletas.filter(a => getRunnerAge(a.fecha_nacimiento, scope.raceDate) === null).length;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(180, 180, 180);
+  doc.text(`Total: ${atletas.length}  ·  Pagos verificados: ${paidCount}`, 14, 72);
+  doc.text(`Edad calculada al: ${referenceDateLabel}`, 14, 78);
+  doc.text(`Sin fecha de nacimiento válida: ${noBirthDateCount}`, pageW - 14, 72, { align: 'right' });
   doc.setTextColor(accentR, accentG, accentB);
-  doc.text(isCoro ? coroLabel : raceName.toUpperCase(), pageW - 14, headerBottomY + 23, { align: 'right' });
+  doc.text(isCoro ? coroLabel : raceName.toUpperCase().substring(0, 38), pageW - 14, 78, { align: 'right' });
 
-  // ── Barras de distribución por categoría ──
-  let barY     = headerBottomY + 32;
-  const maxC   = Math.max(...Object.values(categoryCounts), 1);
-  const barMaxW = pageW - 28 - 40;
-  const catsBar = [
-    ...CATEGORY_ORDER.filter(c => categoryCounts[c]),
-    ...Object.keys(categoryCounts).filter(c => !CATEGORY_ORDER.includes(c)),
-  ];
-  catsBar.forEach(cat => {
-    const cnt = categoryCounts[cat] || 0;
-    const bw  = (cnt / maxC) * barMaxW;
-    const [r, g, b] = getCategoryColor(cat);
-    doc.setFillColor(20, 20, 20); doc.rect(14, barY, barMaxW, 5, 'F');
-    doc.setFillColor(r, g, b);   doc.rect(14, barY, Math.max(bw, 1), 5, 'F');
-    doc.setFontSize(7); doc.setTextColor(200, 200, 200);
-    doc.text(cat.length > 30 ? cat.substring(0, 28) + '…' : cat, 16, barY + 3.8);
-    doc.setFont('helvetica', 'bold'); doc.setTextColor(r, g, b);
-    doc.text(String(cnt), pageW - 14, barY + 3.8, { align: 'right' });
-    doc.setFont('helvetica', 'normal');
-    barY += 8;
-    if (barY > pageH - 20) { doc.addPage(); barY = 20; }
+  // Resumen de las secciones; el propio plugin gestiona los saltos de página.
+  autoTable(doc, {
+    startY: 84,
+    head: [[mode === 'age_gender' ? 'SECCIÓN · GÉNERO Y EDAD' : 'SECCIÓN', 'CORREDORES']],
+    body: sections.map(section => [section.label, String(section.runners.length)]),
+    theme: 'grid',
+    styles: { font: 'helvetica', fontSize: 8, cellPadding: 2.5, textColor: [230, 230, 230], fillColor: [10, 10, 10], lineColor: [45, 45, 45] },
+    headStyles: { fillColor: [accentR, accentG, accentB], textColor: [0, 0, 0], fontStyle: 'bold' },
+    alternateRowStyles: { fillColor: [18, 18, 18] },
+    margin: { left: 14, right: 14, bottom: 14 },
+    columnStyles: { 1: { halign: 'center', cellWidth: 35 } },
   });
 
-  // ── Secciones por categoría ──
-  const toRender = [
-    ...selectedCategories.filter(c => CATEGORY_ORDER.includes(c)),
-    ...selectedCategories.filter(c => !CATEGORY_ORDER.includes(c)),
-  ];
-  toRender.sort((a, b) => {
-    const ia = CATEGORY_ORDER.indexOf(a), ib = CATEGORY_ORDER.indexOf(b);
-    if (ia === -1) return 1; if (ib === -1) return -1; return ia - ib;
-  });
-
-  toRender.forEach(categoria => {
-    const ca = atletas
-      .filter(a => (a.categoria || 'Sin categoría') === categoria)
-      .sort((a, b) => Number(a.bib_number ?? 9999) - Number(b.bib_number ?? 9999));
-    if (!ca.length) return;
+  // ── DETALLE: una sección por cada género+edad o categoría ─────
+  sections.forEach(section => {
+    const rows = [...section.runners].sort((a, b) => {
+      const bibA = Number(a.bib_number ?? Number.MAX_SAFE_INTEGER);
+      const bibB = Number(b.bib_number ?? Number.MAX_SAFE_INTEGER);
+      if (bibA !== bibB) return bibA - bibB;
+      return `${a.apellido} ${a.nombre}`.localeCompare(`${b.apellido} ${b.nombre}`, 'es');
+    });
 
     doc.addPage();
-    const [r, g, b] = getCategoryColor(categoria);
+    const [r, g, b] = section.color;
     doc.setFillColor(r, g, b);
-    doc.rect(0, 0, pageW, 20, 'F');
+    doc.rect(0, 0, pageW, 18, 'F');
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(14);
+    doc.setFontSize(13);
     doc.setTextColor(0, 0, 0);
-    doc.text(categoria.toUpperCase(), pageW / 2, 13, { align: 'center' });
+    doc.text(section.label.toUpperCase().substring(0, 90), 14, 12);
     doc.setFontSize(9);
-    doc.text(`${ca.length} ATLETAS`, pageW - 14, 13, { align: 'right' });
-    // [V4.2-2] Carrera en esquina izquierda de cada sección
-    doc.setFontSize(7);
-    doc.text(isCoro ? coroLabel : raceName.toUpperCase().substring(0, 18), 14, 13);
+    doc.text(`${rows.length} CORREDORES`, pageW - 14, 12, { align: 'right' });
 
     autoTable(doc, {
-      startY: 25,
-      head:  [['#', 'Dorsal', 'Atleta', 'Cédula', 'Teléfono', 'Talla', 'Pago', 'Kit']],
-      body:  ca.map((a, idx) => [
-        String(idx + 1),
-        a.bib_number ? `#${a.bib_number}` : '---',
-        `${a.nombre} ${a.apellido}`.toUpperCase(),
-        `V-${a.cedula}`,
-        a.telefono || 'N/A',
-        hasNoShirt(a) ? 'SIN FRANELA' : (a.talla_camiseta || 'N/A'),
-        a.pago_verificado ? '✓' : '—',
-        a.kit_entregado   ? '✓' : '—',
+      startY: 23,
+      head: [['#', 'Dorsal', 'Corredor', 'Edad', 'Género', 'Cédula', 'Teléfono', 'Talla', 'Pago', 'Kit']],
+      body: rows.map((runner, index) => [
+        String(index + 1),
+        runner.bib_number ? `#${runner.bib_number}` : '---',
+        `${runner.nombre} ${runner.apellido}`.toUpperCase(),
+        formatAge(runner, scope.raceDate),
+        getGenderLabel(runner.genero),
+        runner.cedula ? `V-${runner.cedula}` : 'N/A',
+        runner.telefono || 'N/A',
+        hasNoShirt(runner) ? 'SIN FRANELA' : (runner.talla_camiseta || 'N/A'),
+        runner.pago_verificado ? '✓' : '—',
+        runner.kit_entregado ? '✓' : '—',
       ]),
-      theme: 'plain',
+      theme: 'grid',
       styles: {
-        fontSize: 8, cellPadding: 3, textColor: [255, 255, 255],
-        lineColor: [40, 40, 40], lineWidth: 0.1, fillColor: [5, 5, 5],
+        font: 'helvetica',
+        fontSize: 7,
+        cellPadding: 2,
+        overflow: 'linebreak',
+        textColor: [235, 235, 235],
+        lineColor: [45, 45, 45],
+        lineWidth: 0.1,
+        fillColor: [5, 5, 5],
       },
-      headStyles: { fillColor: [r, g, b], textColor: [0, 0, 0], fontStyle: 'bold', fontSize: 8 },
+      headStyles: { fillColor: [r, g, b], textColor: [0, 0, 0], fontStyle: 'bold', fontSize: 7 },
       alternateRowStyles: { fillColor: [15, 15, 15] },
+      margin: { left: 10, right: 10, bottom: 13 },
+      columnStyles: {
+        0: { cellWidth: 8, halign: 'center' },
+        1: { cellWidth: 15, halign: 'center' },
+        2: { cellWidth: 47 },
+        3: { cellWidth: 11, halign: 'center' },
+        4: { cellWidth: 23 },
+        5: { cellWidth: 22 },
+        6: { cellWidth: 23 },
+        7: { cellWidth: 23 },
+        8: { cellWidth: 13, halign: 'center' },
+        9: { cellWidth: 13, halign: 'center' },
+      },
+      didDrawPage: () => {
+        // Repite el título en páginas adicionales de una misma sección.
+        const pageNumber = (doc.internal as any).getCurrentPageInfo?.().pageNumber;
+        if (pageNumber > 1) {
+          doc.setFontSize(6);
+          doc.setTextColor(105, 105, 105);
+          doc.text(`${section.label.toUpperCase()} · ${raceName.toUpperCase().substring(0, 45)}`, 10, pageH - 7);
+        }
+      },
     });
   });
 
-  // ── [V4.2-2] Footer en todas las páginas ──
-  const tp = (doc.internal as any).getNumberOfPages?.() ?? 1;
-  for (let i = 1; i <= tp; i++) {
-    doc.setPage(i);
+  // ── PIE DE PÁGINA ──────────────────────────────────────────────
+  const totalPages = (doc.internal as any).getNumberOfPages?.() ?? 1;
+  for (let page = 1; page <= totalPages; page++) {
+    doc.setPage(page);
+    doc.setFont('helvetica', 'normal');
     doc.setFontSize(6);
-    doc.setTextColor(80, 80, 80);
-    const footerText = isCoro
-      ? `CORO 499 · RAYOCERO · Valkyron Group · Pág ${i}/${tp}`
-      : `RAYOCERO · Valkyron Group · Pág ${i}/${tp}`;
-    doc.text(footerText, pageW / 2, pageH - 5, { align: 'center' });
+    doc.setTextColor(90, 90, 90);
+    const footer = isCoro
+      ? `CORO 499 · RAYOCERO · EDAD AL ${referenceDateLabel} · Valkyron Group · Pág ${page}/${totalPages}`
+      : `RAYOCERO · EDAD AL ${referenceDateLabel} · Valkyron Group · Pág ${page}/${totalPages}`;
+    doc.text(footer, pageW / 2, pageH - 4, { align: 'center' });
   }
 
-  // ── Guardar ──
-  const suffix    = mode === 'general' ? 'GENERAL'
-    : mode === 'specific' ? selectedCategories[0]?.replace(/\s+/g, '_').toUpperCase()
-    : 'SEGMENTADO';
-  const raceSlug  = isCoro
-    ? 'CORO499'
-    : raceName.replace(/\s+/g, '_').toUpperCase().substring(0, 14);
-  doc.save(`RAYOCERO_${raceSlug}_${suffix}_${Date.now()}.pdf`);
+  const modeSuffix = mode === 'age_gender' ? 'EDAD_GENERO'
+    : mode === 'general' ? 'GENERAL'
+      : mode === 'specific' ? (selectedCategories[0]?.replace(/\s+/g, '_').toUpperCase() || 'CATEGORIA')
+        : 'POR_CATEGORIA';
+  const raceSlug = isCoro ? 'CORO499' : raceName.replace(/\s+/g, '_').toUpperCase().substring(0, 14);
+  doc.save(`RAYOCERO_${raceSlug}_${modeSuffix}_${Date.now()}.pdf`);
 };
 
 /* PDFExportModal — [V4.2-2] recibe scope */
 const PDFExportModal: React.FC<PDFExportModalProps> = ({ atletas, raceName, scope, onClose }) => {
-  const [mode, setMode]           = useState<PDFMode>('segmented');
+  const [mode, setMode]           = useState<PDFMode>('age_gender');
   const [selectedCategory, setSC] = useState('');
   const [modalidadFilter, setMF]  = useState<PDFModalidadFilter>('todos');
   const [isGenerating, setIsGen]  = useState(false);
@@ -861,10 +988,16 @@ const PDFExportModal: React.FC<PDFExportModalProps> = ({ atletas, raceName, scop
     return `${base} bg-white/10 border-white/20 text-white`;
   };
 
+  const genderAgeSections = useMemo(
+    () => buildAgeGenderSections(filteredAtletas, scope.raceDate),
+    [filteredAtletas, scope.raceDate],
+  );
+
   const pdfModeOptions: { id: PDFMode; label: string; desc: string }[] = [
-    { id: 'segmented', label: 'Segmentado por categoría', desc: `Portada con barras + sección por categoría (${availableCategories.length} cats, ${filteredAtletas.length} atletas)` },
-    { id: 'specific',  label: 'Categoría específica',     desc: 'Solo una categoría' },
-    { id: 'general',   label: 'Lista general',             desc: 'Todos en una tabla' },
+    { id: 'age_gender', label: 'Seccionado por edad y género', desc: `${genderAgeSections.length} secciones · edad calculada a la fecha de la carrera` },
+    { id: 'segmented', label: 'Segmentado por categoría', desc: `${availableCategories.length} categorías · ${filteredAtletas.length} corredores` },
+    { id: 'specific', label: 'Categoría específica', desc: 'Solo una categoría' },
+    { id: 'general', label: 'Lista general', desc: 'Todos los corredores en una sola tabla' },
   ];
 
   const handleGenerate = async () => {
@@ -875,6 +1008,8 @@ const PDFExportModal: React.FC<PDFExportModalProps> = ({ atletas, raceName, scop
       else if (mode === 'specific') {
         if (!selectedCategory) { alert('Selecciona una categoría.'); setIsGen(false); return; }
         cats = [selectedCategory];
+      } else if (mode === 'age_gender') {
+        cats = [];
       } else {
         cats = [...new Set(filteredAtletas.map(a => a.categoria || 'Sin categoría'))];
       }
