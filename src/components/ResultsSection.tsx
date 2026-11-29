@@ -42,6 +42,17 @@
  *   ─ Guard UUID en la consulta: un race_id no-UUID ya no dispara HTTP 400 en PostgREST.
  *   ─ Selector inicial: 4 eventos (2×2 en tablet, 4 columnas ≥1024px). LED Coro primero.
  *
+ * EVOLUCIÓN V4.9.2: Publicación de resultados oficiales WE RUN RAYOCERO LED 10K · CORO.
+ *   ─ `resultados_werun_led_coro_2026.json` (479 registros, 419 con tiempo) reemplaza el
+ *     arreglo vacío `[]` de V4.9.1: la tabla general y el podio absoluto dejan de mostrar
+ *     "Resultados en procesamiento" y pasan a construirse desde el dataset real.
+ *   ─ Clasificación por CHIP (criterio 'chip', igual que Coro): mismas reglas de podio,
+ *     orden de tabla y tiempo mostrado ya usadas en el motor multi-evento. Cero cambios
+ *     de lógica: solo se sustituye la fuente de datos de LEDCORO_DATASET.
+ *   ─ La consulta individual por dorsal sigue resolviendo primero contra Supabase (estado
+ *     en vivo + contacto de emergencia) y cae a este JSON si no hay registro en Supabase,
+ *     exactamente como ya hacía el motor para Coro y WE RUN.
+ *
  * EVOLUCIÓN V4.9: Panel de contacto de emergencia accesible por QR en dorsales.
  *   ─ QR en dorsal apunta a /resultados?evento=<id>&bib=<dorsal>&emergencia=1
  *   ─ Param `emergencia=1` auto-busca el dorsal y abre el panel de emergencia directo.
@@ -124,8 +135,9 @@
  *   CERT_BG_IMG  → @/assets/IMG_4003.jpg   (cambiar por mapa aéreo de Coro cuando esté)
  *   CERT_LOGO_IMG→ @/assets/logo.png       (cambiar por logo-499.png cuando esté)
  *
- * DATA REQUERIDA V4.8:
- *   @/data/resultados_werun10k_barquisimeto_2026.json  (608 registros, 604 con tiempo)
+ * DATA REQUERIDA V4.9.2:
+ *   @/data/resultados_werun10k_barquisimeto_2026.json   (608 registros, 604 con tiempo)
+ *   @/data/resultados_werun_led_coro_2026.json           (479 registros, 419 con tiempo)
  */
 
 import { useState, useCallback, useEffect, useMemo, useRef, lazy, Suspense, createContext, useContext } from 'react'; // V4.8: + createContext, useContext
@@ -138,6 +150,7 @@ import mapImg  from '@/assets/IMG_4003.jpg';
 import logoImg from '@/assets/logo.png';
 import RESULTADOS_JSON from '@/data/resultados_499_coro_2026.json';
 import RESULTADOS_WERUN_JSON from '@/data/resultados_werun10k_barquisimeto_2026.json'; // V4.8
+import RESULTADOS_LEDCORO_JSON from '@/data/resultados_werun_led_coro_2026.json'; // V4.9.2
 import caninataCert5K from '@/assets/caninata-cert-5k.png';
 import caninataCert10K from '@/assets/caninata-cert-10k.png';
 
@@ -1228,12 +1241,15 @@ const WERUN_CONFIG: RaceConfig = {
 };
 
 /**
- * @brief V4.9.1 — Dataset WE RUN LED Coro. Vacío (published=false) hasta la carrera:
- *        la consulta individual resuelve en vivo desde Supabase (estado + contacto de
- *        emergencia) y la tabla muestra "Resultados en procesamiento".
- * @note  Post-carrera: importar el JSON oficial y sustituir `[]` por él. Nada más cambia.
+ * @brief V4.9.2 — Dataset WE RUN LED Coro. Se construye desde los resultados oficiales
+ *        publicados (`resultados_werun_led_coro_2026.json`, 479 registros / 419 con
+ *        tiempo). Clasificación por CHIP, igual que Coro: la tabla y el podio absoluto
+ *        dejan de mostrar "Resultados en procesamiento" en cuanto este archivo tiene
+ *        contenido. La consulta individual por dorsal sigue resolviendo primero contra
+ *        Supabase (estado en vivo + contacto de emergencia) y cae a este JSON si no hay
+ *        registro en Supabase.
  */
-const LEDCORO_DATASET: RaceDataset = construirDataset([], 'chip');
+const LEDCORO_DATASET: RaceDataset = construirDataset(RESULTADOS_LEDCORO_JSON, 'chip');
 
 /** @brief V4.9.1 — WE RUN RAYOCERO LED 10K & 5K · Coro, Falcón · 28-11-2026. */
 const LEDCORO_CONFIG: RaceConfig = {
